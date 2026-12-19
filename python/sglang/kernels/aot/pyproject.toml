@@ -1,0 +1,34 @@
+[build-system]
+requires = [
+  "setuptools>=61.0",
+  "wheel",
+]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sglang-kernel"
+dynamic = ["version"]
+authors = [
+  { name="SGLang Kernel Team", email="sglang@lmsys.org" },
+]
+description = "Kernel Library for SGLang"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { file = "LICENSE" }
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "License :: OSI Approved :: Apache Software License",
+  "Environment :: GPU :: NVIDIA CUDA"
+]
+dependencies = ["torch>=2.10.0"]
+
+[project.urls]
+"Homepage" = "https://github.com/sgl-project/sglang/tree/main/python/sglang/kernels/aot"
+"Bug Tracker" = "https://github.com/sgl-project/sglang/issues"
+
+[tool.setuptools.packages.find]
+where = ["python"]
+include = ["sgl_kernel*"]
+
+[tool.setuptools.package-dir]
+"" = "python"
