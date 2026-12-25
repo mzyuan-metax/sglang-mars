@@ -64,11 +64,17 @@ class DualGemm:
         if not is_cuda():
             return None
 
-        from sglang.kernels.ops.gemm.cutedsl_dual_gemm import (
-            MAX_DUAL_GEMM_DECODE_TOKENS,
-            DualGemmQuantMode,
-            can_use_dual_gemm,
-        )
+        try:
+            from sglang.kernels.ops.gemm.cutedsl_dual_gemm import (
+                MAX_DUAL_GEMM_DECODE_TOKENS,
+                DualGemmQuantMode,
+                can_use_dual_gemm,
+            )
+        except ImportError:
+            # Mars port guard: cutedsl dual-gemm requires the NVIDIA cuda-python
+            # driver bindings, unavailable on the hpcc stack; fall back to the
+            # standard (non-dual-gemm) path instead of crashing scheduler init.
+            return None
         from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 
         gate_up_method = gate_up_proj.quant_method
