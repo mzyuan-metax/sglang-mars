@@ -1,0 +1,200 @@
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import torch
+
+from sglang.srt.layers.attention.linear import gdn_backend
+from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.utils import is_hip
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
+from sglang.test.kits.attention_unittest.attention_methods.gdn_attention import (
+    GDNAttentionCase,
+    make_gdn_cases,
+    make_gdn_cuda_graph_cases,
+    make_gdn_layout_cases,
+    make_gdn_split_op_cases,
+    make_gdn_verify_cases,
+    run_gdn_attention_case,
+)
+from sglang.test.kits.attention_unittest.hybrid_dispatch import (
+    check_eager_dispatch,
+    check_graph_dispatch,
+)
+from sglang.test.kits.attention_unittest.runner_modes.cuda_graph_decode_runner import (
+    run_gdn_cuda_graph_decode_case,
+)
+from sglang.test.kits.attention_unittest.runner_modes.speculative_target_verify_runner import (
+    run_gdn_eagle_verify_case,
+    run_gdn_eagle_verify_cuda_graph_case,
+)
+from sglang.test.kits.attention_unittest.runner_modes.split_op_runner import (
+    run_gdn_split_op_extend_case,
+)
+from sglang.test.test_utils import CustomTestCase
+
+register_cuda_ci(est_time=29, stage="base-b", runner_config="4-gpu-b200")
+register_cuda_ci(est_time=13, stage="base-b", runner_config="1-gpu-small")
+register_amd_ci(est_time=20, suite="base-b-test-1-gpu-large-amd")
+
+
+@unittest.skipIf(not torch.cuda.is_available(), "CUDA is required")
+class TestTritonGDNBackendCorrectness(CustomTestCase):
+    CASES = make_gdn_cases("triton")
+    CUDA_GRAPH_CASES = make_gdn_cuda_graph_cases("triton")
+    SPLIT_OP_CASES = make_gdn_split_op_cases("triton")
+    # GDN verify covers EAGLE chain/tree plus the non-EAGLE chain spec
+    # kinds (frozen_kv_mtp, dflash, ngram). All three pass against the
+    # pure-PyTorch gated-delta recurrence reference; the GDN backend
+    # treats them uniformly via the spec_info custom/tree mask.
+    EAGLE_VERIFY_CASES = make_gdn_verify_cases("triton")
+    EAGLE_VERIFY_CUDA_GRAPH_CASES = make_gdn_verify_cases("triton", cuda_graph=True)
+
+    def test_projected_gdn_attention_cases(self):
+        for case in self.CASES:
+            with self.subTest(case=case.name, backend=case.backend):
+                run_gdn_attention_case(self, case)
+
+    def test_multi_item_scoring_mixed_batch_with_empty_query(self):
+        case = GDNAttentionCase(
+            name="gdn_mis_mixed_batch_empty_query",
+            backend="triton",
+            forward_mode=ForwardMode.EXTEND,
+            num_k_heads=2,
+            num_v_heads=2,
+            page_size=1,
+            prefix_lens=(0, 0),
+            extend_lens=(9, 7),
+            mis_delimiter_indices=((0, 3, 8), (4, 6)),
+            conv_history_weight=0.25,
+        )
+        run_gdn_attention_case(self, case)
+
+    def test_multi_item_scoring_crosses_chunk_boundaries(self):
+        case = GDNAttentionCase(
+            name="gdn_mis_chunk_boundaries",
+            backend="triton",
+            forward_mode=ForwardMode.EXTEND,
+            num_k_heads=2,
+            num_v_heads=2,
+            page_size=1,
+            prefix_lens=(0,),
+            extend_lens=(201,),
+            mis_delimiter_indices=((5, 69, 134, 200),),
+            conv_history_weight=0.25,
+        )
+        run_gdn_attention_case(self, case, max_context_len=256)
+
+    def test_multi_item_scoring_empty_query(self):
+        case = GDNAttentionCase(
+            name="gdn_mis_empty_query",
+            backend="triton",
+            forward_mode=ForwardMode.EXTEND,
+            num_k_heads=2,
+            num_v_heads=2,
+            page_size=1,
+            prefix_lens=(0, 0),
+            extend_lens=(6, 8),
+            mis_delimiter_indices=((0, 2, 5), (3, 5, 7)),
+            conv_history_weight=0.25,
+        )
+        run_gdn_attention_case(self, case)
+
+    # Layout-robustness. See dense/test_triton.py for the rationale.
+    # shuffled_pages is the default for all tests; this method opts
+    # into the more aggressive interleaved_pages + non_monotonic_extend.
+    # GDN Triton handles all non-tidy layouts cleanly.
+    LAYOUT_ROBUSTNESS_CASES = make_gdn_layout_cases("triton")
+
+    def test_layout_robustness_cases(self):
+        for case in self.LAYOUT_ROBUSTNESS_CASES:
+            for layout in ("interleaved_pages", "non_monotonic_extend"):
+                if layout == "non_monotonic_extend" and case.forward_mode.is_decode():
+                    continue
+                with self.subTest(case=case.name, layout=layout):
+                    run_gdn_attention_case(self, case, loc_layout=layout)
+
+    def test_runner_mode_cuda_graph_decode_cases(self):
+        for case in self.CUDA_GRAPH_CASES:
+            with self.subTest(case=case.name, backend=case.backend):
+                run_gdn_cuda_graph_decode_case(self, case)
+
+    @unittest.skipIf(
+        is_hip(),
+        "split-op extend runner exercises the piecewise-CUDA-graph path "
+        "(TcPiecewiseForwardContext.num_tokens), which is not wired on ROCm.",
+    )
+    def test_runner_mode_split_op_extend_cases(self):
+        for case, static_num_tokens in self.SPLIT_OP_CASES:
+            for breakable in (False, True):
+                runner = "bcg" if breakable else "pcg"
+                with self.subTest(
+                    case=case.name,
+                    backend=case.backend,
+                    runner=runner,
+                ):
+                    run_gdn_split_op_extend_case(
+                        self,
+                        case,
+                        breakable=breakable,
+                        static_num_tokens=static_num_tokens,
+                    )
+
+    def test_runner_mode_eagle_verify_cases(self):
+        for case, topk, spec_kind in self.EAGLE_VERIFY_CASES:
+            with self.subTest(
+                case=case.name,
+                backend=case.backend,
+                topk=topk,
+                spec_kind=spec_kind,
+            ):
+                run_gdn_eagle_verify_case(self, case, topk=topk, spec_kind=spec_kind)
+
+    def test_triton_target_verify_skips_prefill_qkv_materialization(self):
+        case, topk, spec_kind = self.EAGLE_VERIFY_CASES[0]
+        with patch.object(
+            gdn_backend,
+            "fused_qkv_split_gdn_prefill",
+            side_effect=AssertionError,
+        ):
+            run_gdn_eagle_verify_case(self, case, topk=topk, spec_kind=spec_kind)
+
+    def test_runner_mode_eagle_verify_cuda_graph_cases(self):
+        for case, topk, spec_kind in self.EAGLE_VERIFY_CUDA_GRAPH_CASES:
+            with self.subTest(
+                case=case.name,
+                backend=case.backend,
+                topk=topk,
+                spec_kind=spec_kind,
+            ):
+                run_gdn_eagle_verify_cuda_graph_case(
+                    self, case, topk=topk, spec_kind=spec_kind
+                )
+
+    def test_hybrid_dispatch_eager_init_forward_metadata_fan_out(self):
+        check_eager_dispatch()
+
+    def _make_sentinel_fb(self):
+        return SimpleNamespace(
+            batch_size=3,
+            forward_mode=ForwardMode.DECODE,
+            req_pool_indices=object(),
+            seq_lens=object(),
+            seq_lens_cpu=object(),
+            seq_lens_sum=42,
+            spec_info=object(),
+            encoder_lens=None,
+            positions=object(),
+            input_ids=object(),
+            out_cache_loc=None,
+        )
+
+    def test_hybrid_dispatch_replay_init_forward_metadata_fan_out(self):
+        check_graph_dispatch(self._make_sentinel_fb())
+
+    def test_hybrid_dispatch_capture_init_forward_metadata_fan_out(self):
+        check_graph_dispatch(self._make_sentinel_fb(), in_capture=True)
+
+
+if __name__ == "__main__":
+    unittest.main()

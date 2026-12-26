@@ -1,0 +1,140 @@
+import unittest
+
+import torch
+
+from sglang.srt.utils import is_hip
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
+from sglang.test.kits.attention_unittest import case_checks, dense_cases
+from sglang.test.kits.attention_unittest.attention_methods.dense_attention import (
+    make_dense_cases,
+    run_dense_attention_case,
+)
+from sglang.test.kits.attention_unittest.runner_modes.cuda_graph_decode_runner import (
+    run_dense_cuda_graph_decode_case,
+)
+from sglang.test.kits.attention_unittest.runner_modes.speculative_draft_extend_runner import (
+    run_dense_draft_extend_v2_cuda_graph_case,
+    run_dense_eagle_draft_extend_v2_cuda_graph_runner_case,
+)
+from sglang.test.kits.attention_unittest.runner_modes.speculative_draft_runner import (
+    run_dense_eagle_draft_cuda_graph_runner_case,
+    run_dense_frozen_kv_mtp_cuda_graph_runner_case,
+)
+from sglang.test.kits.attention_unittest.runner_modes.speculative_target_verify_runner import (
+    run_dense_spec_verify_case,
+    run_dense_spec_verify_cuda_graph_case,
+)
+from sglang.test.kits.attention_unittest.runner_modes.split_op_runner import (
+    run_dense_split_op_extend_case,
+)
+from sglang.test.test_utils import CustomTestCase
+
+register_cuda_ci(est_time=37, stage="base-b", runner_config="4-gpu-b200")
+register_cuda_ci(est_time=18, stage="base-b", runner_config="1-gpu-small")
+register_amd_ci(est_time=25, suite="base-b-test-1-gpu-large-amd")
+
+
+@unittest.skipIf(not torch.cuda.is_available(), "CUDA is required")
+class TestTritonDenseAttentionBackendCorrectness(CustomTestCase):
+    CASES = make_dense_cases("triton")
+    CUDA_GRAPH_CASES = dense_cases.decode_cases("triton")
+    SPLIT_OP_CASES = dense_cases.split_op_cases("triton")
+    SPEC_VERIFY_CASES = dense_cases.verify_cases("triton")
+    SPEC_VERIFY_CUDA_GRAPH_CASES = dense_cases.verify_cases("triton", cuda_graph=True)
+    DRAFT_EXTEND_V2_CUDA_GRAPH_CASES = (
+        dense_cases.draft_extend(
+            "triton", "runner_cuda_graph_eagle_draft_extend_v2_fixed_tokens"
+        ),
+    )
+    EAGLE_DRAFT_EXTEND_V2_RUNNER_CASES = (
+        dense_cases.draft_extend(
+            "triton", "runner_eagle_draft_extend_v2_cuda_graph_runner_fixed_tokens"
+        ),
+    )
+    EAGLE_DRAFT_RUNNER_CASES = dense_cases.eagle_draft_cases("triton")
+    FROZEN_KV_MTP_RUNNER_CASES = (
+        dense_cases.decode(
+            "triton", "runner_frozen_kv_mtp_decode_cuda_graph", prefix_lens=(4, 7)
+        ),
+    )
+
+    def test_projected_dense_attention_cases(self):
+        case_checks.run_cases(self, self.CASES, run_dense_attention_case)
+
+    # Layout-robustness: re-run a representative extend + decode under
+    # non-tidy `(req_to_token, out_cache_loc)` mappings. The fixture's
+    # default contiguous layout uses
+    # `_token_loc(req_idx, pos) = page_size + req_idx * max_ctx + pos`,
+    # which is affine in `pos` — it hides any backend bug that assumes
+    # `out_cache_loc` is monotonic within a request, or that a request's
+    # pages occupy a contiguous physical range. Production allocators
+    # routinely produce non-tidy `out_cache_loc` after fragmentation,
+    # so these layouts catch a class of metadata-derivation bugs the
+    # default layout doesn't exercise. The reference doesn't change —
+    # it computes attention from projected Q/K/V directly without
+    # reading the cache.
+    LAYOUT_ROBUSTNESS_CASES = dense_cases.layout_cases("triton")
+
+    def test_layout_robustness_cases(self):
+        case_checks.check_layouts(
+            self, self.LAYOUT_ROBUSTNESS_CASES, run_dense_attention_case
+        )
+
+    def test_runner_mode_cuda_graph_decode_cases(self):
+        case_checks.run_cases(
+            self, self.CUDA_GRAPH_CASES, run_dense_cuda_graph_decode_case
+        )
+
+    @unittest.skipIf(
+        is_hip(),
+        "split-op extend runner exercises the piecewise-CUDA-graph path "
+        "(TcPiecewiseForwardContext.num_tokens), which is not wired on ROCm.",
+    )
+    def test_runner_mode_split_op_extend_cases(self):
+        case_checks.check_split_op(
+            self, self.SPLIT_OP_CASES, run_dense_split_op_extend_case
+        )
+
+    def test_runner_mode_spec_verify_cases(self):
+        case_checks.check_spec_verify(
+            self, self.SPEC_VERIFY_CASES, run_dense_spec_verify_case
+        )
+
+    def test_runner_mode_spec_verify_cuda_graph_cases(self):
+        case_checks.check_spec_verify(
+            self,
+            self.SPEC_VERIFY_CUDA_GRAPH_CASES,
+            run_dense_spec_verify_cuda_graph_case,
+        )
+
+    def test_runner_mode_eagle_draft_extend_v2_cuda_graph_cases(self):
+        case_checks.check_draft_extend(
+            self,
+            self.DRAFT_EXTEND_V2_CUDA_GRAPH_CASES,
+            run_dense_draft_extend_v2_cuda_graph_case,
+        )
+
+    def test_runner_mode_eagle_draft_extend_v2_cuda_graph_runner_cases(self):
+        case_checks.run_cases(
+            self,
+            self.EAGLE_DRAFT_EXTEND_V2_RUNNER_CASES,
+            run_dense_eagle_draft_extend_v2_cuda_graph_runner_case,
+        )
+
+    def test_runner_mode_eagle_draft_cuda_graph_runner_cases(self):
+        case_checks.check_eagle_draft(
+            self,
+            self.EAGLE_DRAFT_RUNNER_CASES,
+            run_dense_eagle_draft_cuda_graph_runner_case,
+        )
+
+    def test_runner_mode_frozen_kv_mtp_cuda_graph_runner_cases(self):
+        case_checks.run_cases(
+            self,
+            self.FROZEN_KV_MTP_RUNNER_CASES,
+            run_dense_frozen_kv_mtp_cuda_graph_runner_case,
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

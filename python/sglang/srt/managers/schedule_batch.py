@@ -1,0 +1,1636 @@
+from __future__ import annotations
+
+from sglang.srt.runtime_context import (
+    get_disagg,
+    get_schedule,
+)
+from sglang.srt.utils.common import ceil_align, flatten_arrays_to_pinned_cpu
+from sglang.srt.utils.device import is_pin_memory_available
+
+# Copyright 2023-2024 SGLang Team
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ==============================================================================
+"""
+Store information about requests and batches.
+
+The following is the flow of data structures for a batch:
+
+ScheduleBatch -> ForwardBatch
+
+- ScheduleBatch is managed by `scheduler.py::Scheduler`.
+  It contains high-level scheduling data. Most of the data is on the CPU.
+- ForwardBatch is managed by `model_runner.py::ModelRunner`.
+  It contains low-level tensor data. Most of the data consists of GPU tensors.
+  It is constructed directly from a ScheduleBatch by `ForwardBatch.init_new`.
+"""
+
+import dataclasses
+import logging
+import operator
+import sys
+from array import array
+from functools import lru_cache
+from http import HTTPStatus
+from typing import TYPE_CHECKING, Any, List, Optional, Tuple, Union
+
+import msgspec
+import torch
+
+from sglang.srt.beam_search.batch_tail import (
+    BeamTail,
+    append_beam_tail,
+    beam_launch_complete,
+    beam_retraction_order,
+    num_beam_member_rows,
+    strip_beam_tail,
+)
+from sglang.srt.disaggregation.decode_schedule_batch_mixin import (
+    ScheduleBatchDisaggregationDecodeMixin,
+)
+from sglang.srt.layers.attention.mamba.prefill_track_metadata import (
+    build_prefill_track_metadata,
+)
+from sglang.srt.managers.decode_rows import DecodeRows
+from sglang.srt.managers.req import Req
+from sglang.srt.managers.req_types import FINISH_ABORT, TokenIdRows
+from sglang.srt.managers.scheduler_components.new_token_ratio_tracker import (
+    NewTokenRatioTracker,
+)
+from sglang.srt.mem_cache.allocation import (
+    alloc_for_decode,
+    alloc_for_extend,
+)
+from sglang.srt.mem_cache.allocation_sizing import decode_alloc_targets
+from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
+from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
+from sglang.srt.mem_cache.capacity import capacity_decision
+from sglang.srt.mem_cache.decode_tracking import (
+    DecodeTracking,
+    prepare_decode_tracking,
+    prepare_mixed_tracking,
+    verify_tracking_for_launch,
+)
+from sglang.srt.mem_cache.kv.track_slots import (
+    EMPTY_TRACKING,
+    StateTrackMetadata,
+    resolve_track_slots,
+)
+from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
+from sglang.srt.mem_cache.prefill_checkpoint import prepare_prefill_checkpoints
+from sglang.srt.mem_cache.prefill_match import (
+    PendingStateInit,
+    reused_cow_rows,
+    take_pending_state_init,
+)
+from sglang.srt.mem_cache.window_retirement import retire_batch_windows
+from sglang.srt.model_executor.encoder_swa_replay import prepare_prefill_replay_resets
+from sglang.srt.model_executor.forward_batch_info import direct_load_back_ints_to_device
+from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
+
+# Keep the original import path for Modality pickled by older senders.
+from sglang.srt.multimodal.modality import Modality as Modality
+from sglang.srt.observability.metrics_collector import DPBalanceStats, DPCooperationInfo
+from sglang.srt.sampling.custom_logit_processor import has_first_row_only_processor
+from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
+from sglang.srt.sampling.sampling_params_pool import SamplingRows
+
+if TYPE_CHECKING:
+    from typing import Any
+
+    from sglang.srt.configs.model_config import ModelConfig
+    from sglang.srt.dllm.config import DllmConfig
+    from sglang.srt.layers.engram_staging import StagedRows
+    from sglang.srt.managers.hisparse_coordinator import HiSparseCoordinator
+    from sglang.srt.managers.scheduler_components.metrics_reporter import PrefillStats
+    from sglang.srt.managers.scheduler_components.request_retirer import (
+        RequestRetirer,
+    )
+    from sglang.srt.speculative.spec_info import SpecInput, SpeculativeAlgorithm
+
+logger = logging.getLogger(__name__)
+
+
+def get_batch_return_hidden_states_mode(reqs: List[Req]) -> CaptureHiddenMode:
+    mode = CaptureHiddenMode.NULL
+    for req in reqs:
+        mode = max(mode, req.return_hidden_states_mode)
+    return mode
+
+
+def split_cached_prefix_by_tier(
+    prefix_len: int,
+    host_hit_len: int,
+    storage_hit_len: int,
+    storage_hit_start: Optional[int] = None,
+    host_hit_is_storage: bool = False,
+) -> tuple[int, int, int]:
+    """Split a request's cached prefix into (device, host, storage) tokens.
+
+    ``host_hit_len`` is the materialized host hit. An exact L3-loaded span is
+    preserved after H2D promotion, while an evicted tail is clipped by
+    ``prefix_len``. In buffer mode host memory is only L3 staging.
+    """
+    host_hit_len = min(prefix_len, host_hit_len)
+    host_start = prefix_len - host_hit_len
+    if storage_hit_start is None:
+        if host_hit_is_storage:
+            storage = host_hit_len
+            host = 0
+        else:
+            storage = min(host_hit_len, storage_hit_len)
+            host = host_hit_len - storage
+    else:
+        storage_end = storage_hit_start + storage_hit_len
+        storage = max(
+            0,
+            min(prefix_len, storage_end) - max(0, storage_hit_start),
+        )
+        storage_in_host = max(
+            0,
+            min(prefix_len, storage_end) - max(host_start, storage_hit_start),
+        )
+        host = 0 if host_hit_is_storage else host_hit_len - storage_in_host
+    device = prefix_len - host - storage
+    return device, host, storage
+
+
+def unresumable_abort_message(*, is_bidir: bool = False) -> str:
+    if get_disagg().disaggregation_mode == "decode":
+        if is_bidir:
+            return (
+                "Retracted request aborted: the rebootstrap recomputes the KV from "
+                "token ids, which cannot rebuild bidir_prefix_len attention. Retry later."
+            )
+        return (
+            "Retracted request aborted: the rebootstrap recomputes the KV from "
+            "token ids, which cannot rebuild multimodal inputs or embeds. Retry later."
+        )
+    return (
+        "Retracted input_embeds request cannot restart after sending output "
+        "or failing to restore its grammar. Retry later."
+    )
+
+
+def retract_all(
+    *,
+    reqs: List[Req],
+    request_retirer: RequestRetirer,
+) -> List[Req]:
+    """Returns the requests to abort, each with its abort reason recorded: those
+    that cannot be resumed, and beam leaders, since beam groups cannot be
+    requeued."""
+    reqs_to_abort = []
+    for idx, req in enumerate(reqs):
+        if req.beam_group is not None:
+            request_retirer.retract_to_abort(
+                req,
+                reason=FINISH_ABORT(
+                    "Beam search group aborted: beam groups cannot be retracted, "
+                    "so they are aborted instead of being requeued.",
+                    status_code=HTTPStatus.SERVICE_UNAVAILABLE,
+                ),
+                evict_for_req_count=len(reqs) - idx,
+            )
+            reqs_to_abort.append(req)
+            continue
+        # Decode-side retract rebootstraps or aborts, so a host backup would be
+        # discarded; non-decode modes never offload.
+        if not request_retirer.retract(
+            req, evict_for_req_count=len(reqs) - idx, offload_kv=False
+        ):
+            if not isinstance(req.to_finish, FINISH_ABORT):
+                req.request_finish(
+                    FINISH_ABORT(
+                        unresumable_abort_message(is_bidir=req.bidir_prefix_len >= 0),
+                        status_code=HTTPStatus.SERVICE_UNAVAILABLE,
+                    )
+                )
+            reqs_to_abort.append(req)
+    return reqs_to_abort
+
+
+def retract_victim(
+    req: Req,
+    *,
+    request_retirer: RequestRetirer,
+    evict_for_req_count: int,
+) -> bool:
+    """Retract one victim; return whether it can resume, else it is aborted
+    with its reason recorded."""
+    if req.beam_group is not None:
+        request_retirer.retract_to_abort(
+            req,
+            reason=FINISH_ABORT(
+                "Beam search group aborted: KV cache pool is full. Beam "
+                "groups cannot be retracted, so they are aborted instead "
+                "of being requeued.",
+                status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
+            ),
+            evict_for_req_count=evict_for_req_count,
+        )
+        return False
+    if request_retirer.retract(
+        req, evict_for_req_count=evict_for_req_count, offload_kv=True
+    ):
+        return True
+    if isinstance(req.to_finish, FINISH_ABORT):
+        return False
+    # No backup or rebuild exists and the device KV is already freed.
+    if get_disagg().disaggregation_mode != "decode":
+        message = unresumable_abort_message()
+        status_code = HTTPStatus.SERVICE_UNAVAILABLE
+    elif get_disagg().disaggregation_decode_retraction_backup == "host_pool":
+        message = "Retraction host KV pool exhausted. Aborting the request."
+        status_code = HTTPStatus.INTERNAL_SERVER_ERROR
+    else:
+        message = (
+            "Retracted under decode memory pressure without a KV backup. Retry later."
+        )
+        status_code = HTTPStatus.SERVICE_UNAVAILABLE
+    req.request_finish(FINISH_ABORT(message, status_code=status_code))
+    logger.warning("retract_victim: aborted request %s: %s", req.rid, message)
+    return False
+
+
+def decode_retraction_order(reqs: List[Req]) -> List[int]:
+    """Return indices ordered from most-preferred to least-preferred to keep.
+
+    The retraction loop pops from the end of this list, so the least-preferred
+    request is retracted first.
+    """
+    sorted_indices = list(range(len(reqs)))
+
+    # TODO(lsyin): improve retraction policy for radix cache
+
+    def length_key(req: Req) -> Tuple[int, int]:
+        return (len(req.output_ids), -len(req.origin_input_ids))
+
+    if get_schedule().retraction_policy == "priority":
+        priority_sign = 1 if get_schedule().schedule_low_priority_values_first else -1
+
+        def retraction_key(req: Req) -> Tuple[int, int, int]:
+            priority = req.priority
+            if priority is None:
+                priority = (
+                    sys.maxsize
+                    if get_schedule().schedule_low_priority_values_first
+                    else -sys.maxsize - 1
+                )
+            return (priority * (-priority_sign), *length_key(req))
+
+        sorted_indices.sort(
+            key=lambda i: retraction_key(reqs[i]),
+            reverse=True,
+        )
+        return sorted_indices
+
+    sorted_indices.sort(
+        key=lambda i: length_key(reqs[i]),
+        reverse=True,
+    )
+    return sorted_indices
+
+
+@capacity_decision
+def retract_decode(
+    *, batch: ScheduleBatch, request_retirer: RequestRetirer
+) -> Tuple[List[Req], float, List[Req]]:
+    """Retract the decoding requests when there is not enough memory."""
+    sorted_indices = decode_retraction_order(batch.reqs)
+    sorted_indices = beam_retraction_order(sorted_indices, batch.reqs)
+
+    retracted_reqs = []
+    reqs_to_abort: List[Req] = []
+    first_iter = True
+    while first_iter or (not batch.check_decode_mem(selected_indices=sorted_indices)):
+        if len(sorted_indices) == 1:
+            # Always keep at least one request
+            break
+
+        first_iter = False
+        idx = sorted_indices.pop()
+        req = batch.reqs[idx]
+        if retract_victim(
+            req,
+            request_retirer=request_retirer,
+            evict_for_req_count=len(sorted_indices),
+        ):
+            retracted_reqs.append(req)
+        else:
+            reqs_to_abort.append(req)
+
+    if len(sorted_indices) <= 1 and not batch.check_decode_mem(
+        selected_indices=sorted_indices
+    ):
+        # Even the last remaining request cannot fit in memory.
+        # Instead of crashing the scheduler, gracefully abort it.
+        last_idx = sorted_indices.pop()
+        last_req = batch.reqs[last_idx]
+        request_retirer.retract_to_abort(
+            last_req,
+            reason=FINISH_ABORT(
+                "Out of memory even after retracting all other requests "
+                "in the decode batch. Aborting the last request.",
+                status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
+            ),
+            evict_for_req_count=0,
+        )
+        reqs_to_abort.append(last_req)
+        logger.warning(
+            "retract_decode: aborted last request %s due to OOM", last_req.rid
+        )
+
+    batch.filter_batch(keep_indices=sorted_indices)
+
+    # Reqs in batch are filtered
+    new_estimate_ratio = NewTokenRatioTracker.estimate_new_token_ratio_after_retract(
+        batch.reqs
+    )
+
+    return retracted_reqs, new_estimate_ratio, reqs_to_abort
+
+
+def token_id_rows_for_extend(
+    rows: List[List[int]],
+    *,
+    logprob_start_len: int,
+    first_scored_pos: int,
+    num_scored: int,
+) -> TokenIdRows:
+    """The rows one extend scores: position q predicts token q + 1, so it reads
+    ``rows[q - logprob_start_len]``, and the last input position an empty row."""
+    first = first_scored_pos - logprob_start_len
+    last = first + num_scored
+    assert num_scored == 0 or (first >= 0 and last <= len(rows) + 1), (
+        f"extend scores rows [{first}, {last}) of {len(rows)} token id rows"
+    )
+    picked = rows[first:last]
+    return TokenIdRows(picked + [[]] * (num_scored - len(picked)))
+
+
+def compute_extend_logprob_start_len(
+    *,
+    logprob_start_len: int,
+    prefix_len: int,
+    extend_len: int,
+    full_untruncated_fill_len: int,
+) -> int:
+    # Key variables:
+    # - logprob_start_len: Absolute position in full sequence where logprob computation begins
+    # - extend_logprob_start_len: Relative position within current extend batch where logprob computation begins
+    # - extend_input_len: Number of tokens that need to be processed in this extend batch
+    if logprob_start_len == -1:
+        resolved_start = full_untruncated_fill_len
+    else:
+        # logprob_start_len should be at least the length of the prefix indices
+        resolved_start = max(logprob_start_len, prefix_len)
+    return min(resolved_start - prefix_len, extend_len)
+
+
+def _compute_chunked_req_next_prompt_token(
+    chunked_req: Optional[Req],
+    vocab_size: int,
+) -> Optional[int]:
+    """Return the next real prompt token after the fill boundary, skipping
+    multimodal placeholder (hash) tokens that lie outside the model vocab."""
+    if chunked_req is None:
+        return None
+    fill_len = chunked_req.extend_end
+    origin_ids = chunked_req.origin_input_ids
+    if fill_len >= len(origin_ids):
+        return None
+    if origin_ids[fill_len] < vocab_size:
+        return int(origin_ids[fill_len])
+    return None
+
+
+@dataclasses.dataclass
+class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
+    """Store all information of a batch on the scheduler."""
+
+    # === Core: request list (ForwardBatch derives lora_ids / rids / positions from it) ===
+    reqs: List[Req]
+
+    # === Global config and shared resources (engine-lifetime; identical across batches) ===
+    # Memory pool and cache
+    req_to_token_pool: ReqToTokenPool = None
+    token_to_kv_pool_allocator: BaseTokenToKVPoolAllocator = None
+    tree_cache: BasePrefixCache = None
+
+    # Batch configs
+    model_config: ModelConfig = None
+
+    # Device
+    device: str = "cuda"
+
+    # HiSparse (engine-level coordinator ref, same across batches)
+    hisparse_coordinator: Optional[HiSparseCoordinator] = None
+
+    # === Batch-variant scheduler state (per-batch; not read by ForwardBatch) ===
+    # Tell whether the current running batch is full so that we can skip
+    # the check of whether to prefill new requests.
+    # This is an optimization to reduce the overhead of the prefill check.
+    batch_is_full: bool = False
+
+    # For chunked prefill in PP
+    chunked_req: Optional[Req] = None
+    chunked_req_next_prompt_token: Optional[int] = None
+    contains_last_prefill_chunk: bool = True
+    # Carries an external-linker load verdict around the PP ring.
+    pp_linker_load: bool = False
+
+    # Tracks process_prefill_chunk() on the original scheduler batch only.
+    prefill_chunk_processed: bool = False
+
+    # The requests this batch was launched with; the in-flight counts are kept
+    # over these.
+    launched_reqs: Optional[Tuple[Req, ...]] = None
+
+    # The last decode step's rows of this running batch, which the next decode
+    # step of the same requests in the same slots reuses. Only ever replaced,
+    # never mutated: in-flight launches still read the rows they launched with.
+    decode_rows: Optional[DecodeRows] = None
+
+    # For DP attention
+    inner_idle_batch: Optional[ScheduleBatch] = None
+    # Decode requests carried alongside a chunked-prefill batch
+    decoding_reqs: List[Req] = None
+
+    req_pool_indices_cpu: torch.Tensor = None  # shape: [b], int64
+
+    # hicache pointer for synchronizing data loading from CPU to GPU
+    hicache_consumer_index: int = -1
+
+    # Metrics
+    dp_cooperation_info: Optional[DPCooperationInfo] = None
+    dp_balance_stats: Optional[DPBalanceStats] = None
+    prefill_stats: Optional[PrefillStats] = None
+    forward_iter: Optional[int] = None
+    launch_ts: Optional[float] = None
+    after_idle_gap: bool = False
+    # The step every attention-DP rank launches together (see DPStepCounter);
+    # None when no MLP-sync gather numbered this step.
+    dp_step_id: Optional[int] = None
+
+    # === GPU tensors crossing to ForwardBatch (clone targets for stream isolation) ===
+    # Batched arguments to model runner
+    input_ids: torch.Tensor = None  # shape: [b], int64
+    # Staging consumed by resolve_forward_inputs (prefill H2D / mixed gather).
+    prefill_input_ids_cpu: Optional[torch.Tensor] = None
+    mix_running_indices: Optional[torch.Tensor] = None
+    # CPU twin of mix_running_indices; lets the overlap tail resolve gather
+    # pinned mirrors without a device sync.
+    mix_running_indices_cpu: Optional[torch.Tensor] = None
+    input_embeds: torch.Tensor = None  # shape: [b, hidden_size], float32
+
+    # Token replacement embeddings and absolute positions (optional).
+    replace_embeds: Optional[torch.Tensor] = None
+    replace_positions: Optional[torch.Tensor] = None
+
+    # Read by ForwardBatch ngram embedding init
+    ne_token_table: torch.Tensor = None
+    # Mask marking chunked (not-yet-finished) prefill requests whose sampled
+    # pseudo next-token must NOT be written into the ngram token table.
+    ne_skip_token_table_update: torch.Tensor = None
+    # DeepSeek-V4.1 engram, extend batches only: [bs, n - 1] int32 predecessors
+    # of each request's first extend token (NgramEmbeddingManager).
+    engram_history: Optional[torch.Tensor] = None
+    # Per engram layer, the rows the scheduler staged (EngramRowStager).
+    engram_staged_rows: Optional[StagedRows] = None
+    encoder_swa_reset: Optional[List[bool]] = None
+
+    req_pool_indices: torch.Tensor = None  # shape: [b], int64
+    seq_lens: torch.Tensor = None  # shape: [b], int64
+
+    # The original sequence lengths, Qwen-1M related
+    orig_seq_lens: torch.Tensor = None  # shape: [b], int32
+
+    # The output locations of the KV cache
+    out_cache_loc: torch.Tensor = None  # shape: [b], int64
+    # DSV4-NPU: KV-only per-pool slot bundle from
+    # DSV4NPUTokenToKVPoolAllocator (None elsewhere).
+    out_cache_loc_dsv4: Optional[Any] = None
+
+    # The forward inputs and the result's launch evidence have separate lifetimes.
+    state_track_metadata: StateTrackMetadata = EMPTY_TRACKING
+    decode_tracking: DecodeTracking | None = None
+    pending_state_init: PendingStateInit = PendingStateInit()
+
+    # Encoder-decoder device tensors (host fields in the host metadata group)
+    encoder_lens: Optional[torch.Tensor] = None
+    encoder_out_cache_loc: Optional[torch.Tensor] = None
+
+    # It comes empty list if logprob is not required.
+    extend_input_logprob_token_ids: Optional[torch.Tensor] = None
+
+    # === Config / flags crossing to ForwardBatch (by-value) ===
+    forward_mode: ForwardMode = None
+    global_forward_mode: Optional[ForwardMode] = None
+
+    # Full-DP metadata from the existing scheduler gather.
+    dp_spec_prefill_coordination_metadata: Optional[tuple] = None
+    dp_spec_prefill_coordination_applied: bool = False
+    dp_spec_prefill_coordination_prefills: Optional[List[bool]] = None
+
+    # For DP attention
+    is_extend_in_batch: bool = False
+    can_run_decode_cuda_graph: bool = False
+    # Rank-consistent EAGLE draft replay gate. Keep it separate so missing
+    # draft-only state does not disable target verification or draft extend.
+    can_run_dp_draft_cuda_graph: bool = False
+    can_run_dp_prefill_cuda_graph: bool = False
+    dp_prefill_cuda_graph_max_prefix_len: int = 0
+    tbo_split_seq_index: Optional[int] = None
+    # Rank-consistent forward mode for the recv skipper, derived from the MLP
+    # sync all-gather (the TBO-only `global_forward_mode` is None without TBO).
+    recv_skipper_forward_mode: Optional[ForwardMode] = None
+    spec_verify_tier_num_tokens: int = -1
+
+    # For processing logprobs
+    return_logprob: bool = False
+
+    # Whether this batch is prefill-only (no token generation needed)
+    is_prefill_only: bool = False
+
+    # Speculative decoding
+    spec_algorithm: SpeculativeAlgorithm = None
+
+    # Whether to return hidden states
+    return_hidden_states: bool = False
+    return_hidden_states_mode: CaptureHiddenMode = CaptureHiddenMode.NULL
+
+    # Has grammar
+    has_grammar: bool = False
+
+    has_bidir_reqs: bool = False
+
+    # The sum of all sequence lengths
+    seq_lens_sum: int = None
+    extend_num_tokens: Optional[int] = None
+
+    # Diffusion LLM
+    dllm_config: Optional[DllmConfig] = None
+
+    # === Host metadata crossing to ForwardBatch (CPU lists / mirrors) ===
+    seq_lens_cpu: torch.Tensor = None  # shape: [b], int64
+
+    # For multimodal inputs
+    multimodal_inputs: Optional[List] = None
+
+    # For processing logprobs
+    top_logprobs_nums: Optional[List[int]] = None
+    token_ids_logprobs: Optional[List[Optional[Union[List[int], TokenIdRows]]]] = None
+
+    # For encoder-decoder architectures
+    encoder_cached: Optional[List[bool]] = None
+    encoder_lens_cpu: Optional[List[int]] = None
+
+    # For extend and mixed chunekd prefill
+    prefix_lens: List[int] = None
+    extend_lens: List[int] = None
+    extend_logprob_start_lens: List[int] = None
+
+    # For DP attention
+    global_num_tokens: Optional[List[int]] = None
+    global_num_tokens_for_logprob: Optional[List[int]] = None
+    # The draft model can use a different MoE A2A backend than the target.
+    draft_global_num_tokens: Optional[List[int]] = None
+    draft_global_num_tokens_for_logprob: Optional[List[int]] = None
+    # Full DP token vector retained for Aiter MegaMoE even when the normal MLP
+    # TP gather path stores only this rank's token count.
+    global_spec_verify_tier_num_tokens: Optional[List[int]] = None
+
+    # Member rows riding one forward; None whenever reqs and rows are 1:1.
+    beam_tail: Optional[BeamTail] = None
+
+    # === Compound crossing to ForwardBatch (carry their own device tensors) ===
+    # Sampling info
+    sampling_info: SamplingBatchInfo = None
+
+    # Speculative decoding
+    # spec_info: Optional[SpecInput] = None
+    spec_info: Optional[SpecInput] = None
+
+    # Read-only views for the existing forward and verify interfaces.
+    @property
+    def mamba_track_indices(self) -> torch.Tensor | None:
+        return self.state_track_metadata.indices
+
+    @property
+    def mamba_track_mask(self) -> torch.Tensor | None:
+        return self.state_track_metadata.mask
+
+    @property
+    def mamba_track_seqlens(self) -> torch.Tensor | None:
+        return self.state_track_metadata.seqlens
+
+    @property
+    def mamba_track_seqlens_cpu(self) -> list[int] | None:
+        return self.state_track_metadata.seqlens_cpu
+
+    @property
+    def mamba_prefill_track_mask_cpu(self) -> list[bool] | None:
+        return self.state_track_metadata.mask_cpu
+
+    @classmethod
+    def init_new(
+        cls,
+        reqs: List[Req],
+        req_to_token_pool: ReqToTokenPool,
+        token_to_kv_pool_allocator: BaseTokenToKVPoolAllocator,
+        tree_cache: BasePrefixCache,
+        model_config: ModelConfig,
+        spec_algorithm: SpeculativeAlgorithm,
+        chunked_req: Optional[Req] = None,
+        dllm_config: Optional[DllmConfig] = None,
+        has_bidir_reqs: Optional[bool] = None,
+        *,
+        device: Union[str, torch.device],
+    ):
+        """``device`` is the model runner's: a request pool kept on the host does
+        not say where the forward runs."""
+        return_logprob = any(req.return_logprob for req in reqs)
+
+        return_hidden_states_mode = get_batch_return_hidden_states_mode(reqs)
+
+        batch = cls(
+            reqs=reqs,
+            req_to_token_pool=req_to_token_pool,
+            token_to_kv_pool_allocator=token_to_kv_pool_allocator,
+            tree_cache=tree_cache,
+            model_config=model_config,
+            return_logprob=return_logprob,
+            has_grammar=any(req.grammar for req in reqs),
+            has_bidir_reqs=(
+                any(req.bidir_prefix_len >= 0 for req in reqs)
+                if has_bidir_reqs is None
+                else has_bidir_reqs
+            ),
+            device=device,
+            spec_algorithm=spec_algorithm,
+            return_hidden_states=return_hidden_states_mode.need_capture(),
+            return_hidden_states_mode=return_hidden_states_mode,
+            is_prefill_only=all(req.is_prefill_only for req in reqs),
+            chunked_req=chunked_req,
+            chunked_req_next_prompt_token=_compute_chunked_req_next_prompt_token(
+                chunked_req,
+                model_config.token_id_vocab_size,
+            ),
+            dllm_config=dllm_config,
+        )
+        return batch
+
+    def batch_size(self):
+        return len(self.reqs)
+
+    def is_empty(self):
+        return len(self.reqs) == 0
+
+    def num_prefill_rows(self) -> int:
+        """The leading rows of the batch that prefill; the rest decode. 0 unless the
+        batch extends."""
+        if not self.forward_mode.is_extend_without_speculative():
+            return 0
+        if self.forward_mode.is_mixed():
+            return len(self.reqs) - len(self.mix_running_indices_cpu)
+        if self.decoding_reqs is not None:
+            return 0
+        return len(self.reqs)
+
+    def add_inflight_step(self) -> None:
+        self.launched_reqs = tuple(self.reqs)
+        for req in self.launched_reqs:
+            req.inflight_steps += 1
+
+    def drop_inflight_step(self) -> None:
+        for req in self.launched_reqs:
+            req.inflight_steps -= 1
+
+    def is_dllm(self):
+        return self.dllm_config is not None
+
+    def grammar_needs_sync(self) -> bool:
+        """Whether a spec algorithm that cannot advance the grammar FSM inside
+        verify() needs this batch's result processed before the next schedule."""
+        return (
+            self.has_grammar
+            and not self.spec_algorithm.is_none()
+            and not self.spec_algorithm.supports_sampling_barrier()
+        )
+
+    def custom_logit_processor_needs_sync(self, *, mixed_chunk: bool) -> bool:
+        """Whether a custom logit processor reads req.output_ids, which only result
+        processing extends, without the sampling barrier's pending output ids. A
+        speculative mixed step calls the barrier for grammar only."""
+        info = self.sampling_info
+        if info is None or not info.facts.custom_logit_processor:
+            return False
+        if not self.spec_algorithm.is_none() and (
+            mixed_chunk or not self.spec_algorithm.supports_sampling_barrier()
+        ):
+            return True
+        return has_first_row_only_processor(info)
+
+    def prepare_encoder_info_extend(
+        self, input_ids: List[array[int]], seq_lens: List[int]
+    ):
+        _pin = is_pin_memory_available(self.device)
+        encoder_lens_cpu = []
+        encoder_cached = []
+
+        for req in self.reqs:
+            im = req.multimodal_inputs
+            if im is None or im.num_image_tokens is None:
+                # No image input
+                encoder_lens_cpu.append(0)
+                encoder_cached.append(True)
+            else:
+                encoder_lens_cpu.append(im.num_image_tokens)
+                encoder_cached.append(
+                    self.forward_mode.is_decode()
+                    or req.prefix_len >= im.num_image_tokens
+                )
+        self.encoder_lens_cpu = encoder_lens_cpu
+        self.encoder_cached = encoder_cached
+
+        self.encoder_lens = torch.tensor(
+            self.encoder_lens_cpu, dtype=torch.int64, pin_memory=_pin
+        ).to(self.device, non_blocking=True)
+
+        # Strip encoder infos
+        pt = 0
+        decoder_out_cache_loc = []
+        encoder_out_cache_loc = []
+        extend_lens = self.extend_lens[:]
+        prefix_lens = self.prefix_lens[:]
+        for i, req in enumerate(self.reqs):
+            encoder_len = self.encoder_lens_cpu[i]
+            seq_lens[i] -= encoder_len
+
+            if req.prefix_len < encoder_len:
+                # NOTE: the encoder part should be considered as a whole
+                assert req.prefix_len == 0
+                input_ids[i] = input_ids[i][encoder_len:]
+                encoder_out_cache_loc.append(self.out_cache_loc[pt : pt + encoder_len])
+                decoder_out_cache_loc.append(
+                    self.out_cache_loc[pt + encoder_len : pt + req.extend_len]
+                )
+                extend_lens[i] -= encoder_len
+                self.extend_num_tokens = self.extend_num_tokens - encoder_len
+            else:
+                decoder_out_cache_loc.append(
+                    self.out_cache_loc[pt : pt + req.extend_len]
+                )
+                prefix_lens[i] -= encoder_len
+
+            pt += req.extend_len
+        self.extend_lens = extend_lens
+        self.prefix_lens = prefix_lens
+
+        # Reassign: ED stripping rebuilds prefill_input_ids_cpu (CPU pinned);
+        # resolve_forward_inputs will H2D this on forward stream. self.input_ids
+        # stays None.
+        self.prefill_input_ids_cpu = flatten_arrays_to_pinned_cpu(input_ids, _pin)
+        self.seq_lens = torch.tensor(seq_lens, dtype=torch.int64, pin_memory=_pin).to(
+            self.device, non_blocking=True
+        )
+        self.seq_lens_cpu = torch.tensor(seq_lens, dtype=torch.int64)
+
+        if not decoder_out_cache_loc:
+            self.out_cache_loc = torch.zeros(0, dtype=torch.int64).to(
+                self.device, non_blocking=True
+            )
+        else:
+            self.out_cache_loc = torch.cat(decoder_out_cache_loc)
+
+        if not encoder_out_cache_loc:
+            self.encoder_out_cache_loc = torch.zeros(0, dtype=torch.int64).to(
+                self.device, non_blocking=True
+            )
+        else:
+            self.encoder_out_cache_loc = torch.cat(encoder_out_cache_loc)
+
+        assert len(self.out_cache_loc) == self.extend_num_tokens, (
+            f"Expected {len(self.out_cache_loc)}, got {self.extend_num_tokens}"
+        )
+
+        if self.extend_input_logprob_token_ids is not None:
+            new_token_ids_parts = []
+            offset = 0
+            extend_logprob_start_lens = self.extend_logprob_start_lens[:]
+            for i, req in enumerate(self.reqs):
+                encoder_len = self.encoder_lens_cpu[i]
+                old_start_len = extend_logprob_start_lens[i]
+                old_contribution = req.extend_len - old_start_len
+
+                if req.prefix_len < encoder_len:
+                    tokens_to_strip = max(0, encoder_len - old_start_len)
+                    new_token_ids_parts.append(
+                        self.extend_input_logprob_token_ids[
+                            offset + tokens_to_strip : offset + old_contribution
+                        ]
+                    )
+                    extend_logprob_start_lens[i] = max(0, old_start_len - encoder_len)
+                else:
+                    new_token_ids_parts.append(
+                        self.extend_input_logprob_token_ids[
+                            offset : offset + old_contribution
+                        ]
+                    )
+
+                offset += old_contribution
+            self.extend_logprob_start_lens = extend_logprob_start_lens
+
+            if new_token_ids_parts:
+                self.extend_input_logprob_token_ids = torch.cat(new_token_ids_parts)
+            else:
+                self.extend_input_logprob_token_ids = None
+
+        for i, req in enumerate(self.reqs):
+            encoder_len = self.encoder_lens_cpu[i]
+            if encoder_len == 0:
+                continue
+            req.logprob_start_len = max(req.logprob_start_len, encoder_len)
+
+    def prepare_for_extend(self):
+        self.forward_mode = ForwardMode.EXTEND
+
+        if self.is_dllm():
+            # For DLLM, we use a separate forward mode
+            self.forward_mode = ForwardMode.DLLM_EXTEND
+
+        # Init tensors
+        reqs = self.reqs
+        input_ids = [r.get_extend_ids() for r in reqs]
+        extend_num_tokens = sum(len(ids) for ids in input_ids)
+        seq_lens = [r.extend_end for r in reqs]
+        orig_seq_lens = [max(r.extend_end, len(r.origin_input_ids)) for r in reqs]
+        prefix_lens = [r.prefix_len for r in reqs]
+        extend_lens = [r.extend_len for r in reqs]
+        extend_logprob_start_lens = [
+            compute_extend_logprob_start_len(
+                logprob_start_len=r.logprob_start_len,
+                prefix_len=prefix_lens[i],
+                extend_len=extend_lens[i],
+                full_untruncated_fill_len=len(r.full_untruncated_fill_ids),
+            )
+            for i, r in enumerate(reqs)
+        ]
+
+        _pin = is_pin_memory_available(self.device)
+        # Stay on pinned CPU; H2D is deferred to forward stream via
+        # resolve_forward_inputs.
+        if self.is_dllm() and all(r.dllm_block is not None for r in reqs):
+            # Every row is already on device for resolve_dllm_inputs.
+            pinned_input_ids = None
+        else:
+            pinned_input_ids = flatten_arrays_to_pinned_cpu(input_ids, _pin)
+        seq_lens_tensor = torch.tensor(seq_lens, dtype=torch.int64, pin_memory=_pin).to(
+            self.device, non_blocking=True
+        )
+        seq_lens_cpu = torch.tensor(seq_lens, dtype=torch.int64)
+        orig_seq_lens_tensor = torch.tensor(
+            orig_seq_lens, dtype=torch.int32, pin_memory=_pin
+        ).to(self.device, non_blocking=True)
+
+        # Set batch fields needed by alloc_for_extend
+        self.prefix_lens = prefix_lens
+        self.extend_lens = extend_lens
+        self.seq_lens = seq_lens_tensor
+        self.seq_lens_cpu = seq_lens_cpu
+        self.extend_num_tokens = extend_num_tokens
+
+        if (resets := prepare_prefill_replay_resets(reqs)) is not None:
+            self.encoder_swa_reset = resets
+        cow_rows = reused_cow_rows(reqs)
+        # Allocate memory
+        out_cache_loc, req_pool_indices_tensor, req_pool_indices_cpu = alloc_for_extend(
+            self
+        )
+
+        # Set fields
+        input_embeds = []
+        all_replace_embeds: List[torch.Tensor] = []
+        all_replace_positions: List[int] = []
+        has_replace_embeds = False
+        input_id_pointer = 0
+        input_id_lens = [len(input_id) for input_id in input_ids]
+        extend_input_logprob_token_ids = []
+        multimodal_inputs = []
+
+        for i, (req, seq_len, pre_len) in enumerate(zip(reqs, seq_lens, prefix_lens)):
+            req.extend_batch_idx += 1
+
+            # If input_embeds are available, store them
+            if req.input_embeds is not None:
+                # Slice to match extend_input_len — PrefillAdder truncates
+                # fill_len/extend_input_len on chunk overflow but not input_embeds.
+                input_embeds.extend(
+                    req.input_embeds[pre_len : pre_len + req.extend_len]
+                )
+
+            if req.positional_embed_overrides is not None:
+                # Override positions are absolute in the full sequence.
+                # Convert to extend-tensor coordinates by subtracting pre_len,
+                # then skip any that fall within the cached prefix.
+                embeds_to_add = []
+                for embed_idx, pos in enumerate(
+                    req.positional_embed_overrides.positions
+                ):
+                    extend_pos = pos - pre_len
+                    if extend_pos < 0 or extend_pos >= req.extend_len:
+                        continue  # Outside current extend chunk, skip
+                    embeds_to_add.append((embed_idx, input_id_pointer + extend_pos))
+                if embeds_to_add:
+                    has_replace_embeds = True
+                    indices, positions = zip(*embeds_to_add)
+                    all_replace_embeds.append(
+                        req.positional_embed_overrides.embeds[list(indices)]
+                    )
+                    all_replace_positions.extend(positions)
+            input_id_pointer += input_id_lens[i]
+
+            multimodal_inputs.append(req.multimodal_inputs)
+
+            # Only calculate cached_tokens once. Once retracted, the 'retracted_stain'
+            # flag will always True
+            if not req.retracted_stain:
+                new_cached = pre_len - req.already_computed
+                if req.is_dllm():
+                    # Denoising revisits the current block while only earlier
+                    # blocks are a reusable prefix. Recomputing that block must
+                    # not subtract its size from cross-request cache hits.
+                    new_cached = max(0, new_cached)
+                req.cached_tokens += new_cached
+
+                # Calculate detailed breakdown of cached tokens by source (for HiCache)
+                # Only compute once on FIRST chunk - subsequent chunks in chunked prefill
+                # would incorrectly count previously computed tokens as cache hits.
+                if not req._cache_breakdown_computed:
+                    # storage_hit_length is set after pop_prefetch_loaded_span()
+                    # returns a completed prefetch.
+                    (
+                        req.cached_tokens_device,
+                        req.cached_tokens_host,
+                        req.cached_tokens_storage,
+                    ) = split_cached_prefix_by_tier(
+                        prefix_len=req.prefix_len,
+                        host_hit_len=req.materialized_host_hit_len(),
+                        storage_hit_len=req.storage_hit_length,
+                        storage_hit_start=req.storage_hit_start,
+                        host_hit_is_storage=req.host_hit_is_storage,
+                    )
+                    req._cache_breakdown_computed = True
+
+                req.already_computed = seq_len
+            req.is_retracted = False
+
+            if self.return_logprob:
+                # Find input logprob token ids.
+                # First, find a global index within origin_input_ids and slide it by 1
+                # to compute input logprobs. It is because you need the next token
+                # to compute input logprobs. E.g., (chunk size 2)
+                #
+                # input_logprobs = [1, 2, 3, 4]
+                # get_fill_ids() = [1, 2]
+                # extend_input_logprob_token_id = [2, 3]
+                #
+                # Note that it can also overflow. In this case, we pad it with 0.
+                # input_logprobs = [1, 2, 3, 4]
+                # get_fill_ids() = [3, 4]
+                # extend_input_logprob_token_id = [4, 0]
+                global_start_idx, global_end_idx = (
+                    req.prefix_len,
+                    req.extend_end,
+                )
+                if req.logprob_start_len == -1:
+                    logprob_start_len = len(req.origin_input_ids)
+                else:
+                    logprob_start_len = req.logprob_start_len
+                # Apply logprob_start_len
+                if global_start_idx < logprob_start_len:
+                    global_start_idx = logprob_start_len
+
+                logprob_token_ids = req.origin_input_ids[
+                    global_start_idx + 1 : global_end_idx + 1
+                ]
+                extend_input_logprob_token_ids.extend(logprob_token_ids)
+
+                # We will need req.extend_len - extend_logprob_start_lens[i] number of
+                # tokens, and logprob_token_ids is for input logprob, so pad the rest of them by 0.
+                extend_input_logprob_token_ids.extend(
+                    [0]
+                    * (
+                        req.extend_len
+                        - extend_logprob_start_lens[i]
+                        - len(logprob_token_ids)
+                    )
+                )
+
+        if self.return_logprob:
+            # Pin so the non_blocking H2D copy in ForwardBatch.init_new is stream-ordered
+            extend_input_logprob_token_ids = torch.tensor(
+                extend_input_logprob_token_ids,
+                pin_memory=is_pin_memory_available(self.device),
+            )
+            # Clamp placeholder or out-of-range token IDs (e.g., multimodal hashes)
+            # so they stay within the vocab boundary before being sent to GPU.
+            extend_input_logprob_token_ids.clamp_(0, self.model_config.vocab_size - 1)
+        else:
+            extend_input_logprob_token_ids = None
+
+        if has_replace_embeds:
+            replace_embeds_tensor = torch.cat(all_replace_embeds, dim=0).to(
+                self.device, non_blocking=True
+            )
+            replace_positions_tensor = torch.tensor(
+                all_replace_positions, dtype=torch.long, device=self.device
+            )
+        else:
+            replace_embeds_tensor = None
+            replace_positions_tensor = None
+
+        self.input_ids = None
+        self.prefill_input_ids_cpu = pinned_input_ids
+        self.req_pool_indices = req_pool_indices_tensor
+        self.req_pool_indices_cpu = req_pool_indices_cpu
+        self.orig_seq_lens = orig_seq_lens_tensor
+        self.out_cache_loc = out_cache_loc
+        self.input_embeds = (
+            torch.tensor(input_embeds, pin_memory=_pin).to(
+                self.device, non_blocking=True
+            )
+            if input_embeds
+            else None
+        )
+        self.replace_embeds = replace_embeds_tensor
+        self.replace_positions = replace_positions_tensor
+        for mm_input in multimodal_inputs:
+            if mm_input is None:
+                continue
+            if isinstance(mm_input.vision_position_ids, torch.Tensor):
+                mm_input.vision_position_ids = mm_input.vision_position_ids.to(
+                    self.device, non_blocking=True
+                )
+            if isinstance(mm_input.visible_frame_counts, torch.Tensor):
+                mm_input.visible_frame_counts = mm_input.visible_frame_counts.to(
+                    self.device, non_blocking=True
+                )
+        self.multimodal_inputs = multimodal_inputs
+        self.seq_lens_sum = sum(seq_lens)
+
+        if self.return_logprob:
+            self.top_logprobs_nums = [r.logprob.top_logprobs_num for r in reqs]
+            self.token_ids_logprobs = [
+                (
+                    r.logprob.token_ids_logprob
+                    if r.logprob.token_ids_logprob_rows is None
+                    else token_id_rows_for_extend(
+                        r.logprob.token_ids_logprob_rows,
+                        logprob_start_len=r.logprob_start_len,
+                        first_scored_pos=prefix_lens[i] + extend_logprob_start_lens[i],
+                        num_scored=extend_lens[i] - extend_logprob_start_lens[i],
+                    )
+                )
+                for i, r in enumerate(reqs)
+            ]
+
+        self.extend_logprob_start_lens = extend_logprob_start_lens
+        self.extend_input_logprob_token_ids = extend_input_logprob_token_ids
+
+        self._prepare_prefill_tracking()
+        self.pending_state_init = take_pending_state_init(
+            reqs, previous=self.pending_state_init, cow_rows=cow_rows
+        )
+
+        if self.model_config.is_encoder_decoder:
+            self.prepare_encoder_info_extend(input_ids, seq_lens)
+
+        # Per-request sampling state is built at each launch.
+        self.sampling_info = SamplingBatchInfo(
+            vocab_size=self.model_config.vocab_size, device=self.device
+        )
+
+    def _prepare_prefill_tracking(self) -> None:
+        self._clear_tracking()
+        checkpoints = prepare_prefill_checkpoints(
+            self.reqs,
+            tree_cache=self.tree_cache,
+            model_config=self.model_config,
+            pool=self.req_to_token_pool,
+            allocator=self.token_to_kv_pool_allocator,
+        )
+        if checkpoints is None:
+            return
+
+        indices = resolve_track_slots(
+            self.req_to_token_pool,
+            self.req_pool_indices,
+            [row.position for row in checkpoints.rows],
+        )
+        self.state_track_metadata = build_prefill_track_metadata(
+            checkpoints, self.reqs, self.device, indices=indices
+        )
+
+    def mix_with_running(self, running_batch: ScheduleBatch):
+        self.forward_mode = ForwardMode.MIXED
+        running_bs = running_batch.batch_size()
+
+        # Same invariant as convert_decode_to_extend: the caller ran
+        # prepare_for_decode, so a tail's prefix is its row length - 1.
+        if self.spec_algorithm.is_none():
+            running_prefix_lens = [s - 1 for s in running_batch.seq_lens_cpu.tolist()]
+        else:
+            # Spec rows sit at the committed base; seq_lens is rebuilt below.
+            running_prefix_lens = [r.seqlen - 1 for r in running_batch.reqs]
+        for req, prefix_len in zip(
+            running_batch.reqs, running_prefix_lens, strict=True
+        ):
+            req.refresh_fill_ids()
+            # req.prefix_len still ends at the last prefill, so req.extend_len is
+            # not 1 here; this row's prefix and extend length live on the batch.
+            req.extend_end = prefix_len + 1
+
+        # Decode tokens of the running portion live in future_map.output_tokens_buf.
+        self.input_ids = None
+        self.mix_running_indices = running_batch.req_pool_indices
+        self.mix_running_indices_cpu = running_batch.req_pool_indices_cpu
+        if not self.spec_algorithm.is_none():
+            # Spec keeps no per-step out_cache_loc on the running batch; gather
+            # each tail's bonus slot at the committed length (rebound under overlap).
+            tail_base = torch.tensor(
+                [r.seqlen - 1 for r in running_batch.reqs],
+                dtype=torch.int64,
+                device=self.seq_lens.device,
+            )
+            running_out_cache_loc = self.req_to_token_pool.req_to_token[
+                running_batch.req_pool_indices.long(),
+                tail_base,
+            ].to(self.out_cache_loc.dtype)
+            # The spec relay is unresolved at schedule time, so merge_batch
+            # would null seq_lens_cpu; rebuild the tails from request state.
+            running_seq_lens_cpu = torch.tensor(
+                [int(r.seqlen) for r in running_batch.reqs], dtype=torch.int64
+            )
+            if self.seq_lens_cpu is None:
+                merged_seq_lens_cpu = running_seq_lens_cpu
+            else:
+                merged_seq_lens_cpu = torch.cat(
+                    [self.seq_lens_cpu, running_seq_lens_cpu]
+                )
+        else:
+            # Non-spec: the running batch carries prepared seq_lens_cpu
+            # (r.seqlen lags it under overlap); merge_batch concats it.
+            tail_base = None
+            running_out_cache_loc = running_batch.out_cache_loc
+            merged_seq_lens_cpu = None
+        out_cache_loc = torch.cat([self.out_cache_loc, running_out_cache_loc])
+
+        self.decode_tracking = None
+        self.state_track_metadata = prepare_mixed_tracking(
+            self.state_track_metadata, running_batch
+        )
+        self._merge_rows(running_batch)
+        self.out_cache_loc = out_cache_loc
+        if merged_seq_lens_cpu is not None:
+            self.seq_lens_cpu = merged_seq_lens_cpu
+        if tail_base is not None:
+            # Spec seq_lens sit at the committed base (bonus token pending);
+            # this step commits it, so tails carry base + 1 or attention drops the row.
+            merged = self.seq_lens.clone()
+            merged[-running_bs:] = tail_base + 1
+            self.seq_lens = merged
+
+        # NOTE: prefix_len is what has been cached, but we don't cache each decode step
+        self.prefix_lens = self.prefix_lens + running_prefix_lens
+        self.extend_lens = self.extend_lens + [1] * running_bs
+        self.extend_num_tokens = self.extend_num_tokens + running_bs
+        # A decode row's input token is the previous output token, whose logprob was
+        # returned with it: start its logprobs at its extend length (none).
+        self.extend_logprob_start_lens = (
+            self.extend_logprob_start_lens + [1] * running_bs
+        )
+        self.is_prefill_only = False
+
+    def decode_to_extend_prefix_lens(
+        self, seq_lens: Optional[List[int]] = None
+    ) -> List[int]:
+        """Each request's prefix once convert_decode_to_extend views it as a
+        1-token extend; the DP vote judges replay on the same view."""
+        if seq_lens is None:
+            seq_lens = self.seq_lens_cpu[: self.batch_size()].tolist()
+        return [seq_len - 1 for seq_len in seq_lens]
+
+    def convert_decode_to_extend(self):
+        """View every decode request as a 1-token extend with its context as
+        prefix, making this a plain extend (prefill) batch. Called after the
+        DP mlp-sync when a peer rank runs extend, so this rank replays the
+        extend graphs; requires prepare_for_decode(); token count unchanged.
+        """
+        bs = self.batch_size()
+        self.forward_mode = ForwardMode.EXTEND
+        # Stale residue from this object's life as a prefill batch; the
+        # extend-merge path would exclude (silently drop) that req otherwise.
+        self.chunked_req = None
+        # Also stale residue; None keeps the prefill result path from
+        # re-reporting old prefill stats for what is decode work.
+        self.prefill_stats = None
+        # Also stale residue: decode rows are never fresh placements, so they
+        # reset no encoder SWA window and fold no replay rows the vote missed.
+        if self.encoder_swa_reset is not None:
+            self.encoder_swa_reset = [False] * bs
+        # A 1-token extend's position is arange(prefix, prefix + 1), so prefix
+        # must be seq_len - 1; output_ids trails the row by one or zero and
+        # cannot stand in for it. Rows past bs are a beam tail, not requests.
+        seq_lens = self.seq_lens_cpu[:bs].tolist()
+        for req, seq_len in zip(self.reqs, seq_lens, strict=True):
+            req.refresh_fill_ids()
+            # end runs one past full_untruncated_fill_ids while output_ids
+            # trails; safe only while decoding_reqs suppresses the checkpoint insert.
+            # As in mix_with_running, read prefix and extend length off the batch.
+            req.extend_end = seq_len
+
+        self.prefix_lens = self.decode_to_extend_prefix_lens(seq_lens)
+        self.extend_lens = [1] * bs
+        self.extend_num_tokens = bs
+        self.extend_logprob_start_lens = [0] * bs
+        self.decoding_reqs = self.reqs
+        self.is_prefill_only = False
+
+    def new_tokens_required_next_decode(
+        self, selected_indices: Optional[List[int]] = None
+    ):
+        page_size = self.token_to_kv_pool_allocator.page_size
+        requests = (
+            self.reqs
+            if selected_indices is None
+            else [self.reqs[i] for i in selected_indices]
+        )
+
+        allocated_lens, target_lens, _ = decode_alloc_targets(
+            requests, page_size=page_size
+        )
+        return sum(
+            ceil_align(target, page_size) - ceil_align(allocated, page_size)
+            for allocated, target in zip(allocated_lens, target_lens)
+        ) + num_beam_member_rows(requests)
+
+    @capacity_decision
+    def check_decode_mem(self, selected_indices: Optional[List[int]] = None):
+        """Whether the next decode step fits in the KV pool. The ALLOCATOR owns
+        the capacity gate (eviction + any per-step reservations of its own) —
+        the retract loop converges on this same check, so allocator-side
+        shortfalls retract gracefully instead of tripping fail-loud alloc
+        errors."""
+        num_tokens = self.new_tokens_required_next_decode(selected_indices)
+        requests = (
+            self.reqs
+            if selected_indices is None
+            else [self.reqs[i] for i in selected_indices]
+        )
+        from sglang.srt.mem_cache.capacity import check_decode_capacity
+
+        return check_decode_capacity(
+            self.tree_cache,
+            self.token_to_kv_pool_allocator,
+            num_tokens=num_tokens,
+            requests=requests,
+            spec_algorithm=self.spec_algorithm,
+        )
+
+    def prepare_encoder_info_decode(self):
+        # Reset the encoder cached status
+        self.encoder_cached = [True] * len(self.reqs)
+
+    def prepare_for_idle(self):
+        self.forward_mode = ForwardMode.IDLE
+        self.input_ids = torch.empty(0, dtype=torch.int64, device=self.device)
+        self.seq_lens = torch.empty(0, dtype=torch.int64, device=self.device)
+        self.seq_lens_cpu = torch.empty(0, dtype=torch.int64)
+        self.orig_seq_lens = torch.empty(0, dtype=torch.int32, device=self.device)
+        self.out_cache_loc = torch.empty(0, dtype=torch.int64, device=self.device)
+        self.req_pool_indices = torch.empty(0, dtype=torch.int64, device=self.device)
+        self.req_pool_indices_cpu = torch.empty(0, dtype=torch.int64)
+        self.seq_lens_sum = 0
+        self.extend_num_tokens = 0
+        self.sampling_info = SamplingBatchInfo(
+            vocab_size=self.model_config.vocab_size, device=self.device
+        )
+        # Workers launch some idle batches themselves, without the scheduler's builds.
+        self.sampling_info.set_launch_state(
+            [], SamplingRows.empty(self.device), num_prefill_rows=0
+        )
+
+    def prepare_for_decode(self):
+        self.forward_mode = ForwardMode.DECODE
+        self._clear_tracking()
+        # Decode embeds the last output token via embed_tokens; clear the stale
+        # prefill-time tensors so they don't leak into ForwardBatch.
+        self.input_embeds = None
+        self.replace_embeds = None
+        self.replace_positions = None
+
+        self.pending_state_init = PendingStateInit()
+
+        if not self.spec_algorithm.is_none():
+            # Spec decoding owns decode preparation (allocation, seq-lens bookkeeping).
+            from sglang.srt.speculative.spec_utils import spec_prepare_for_decode
+
+            self.decode_tracking = verify_tracking_for_launch(self)
+            spec_prepare_for_decode(self)
+            return
+
+        # Beam member rows ride this decode batch: append them to the row
+        # tensors before allocation so alloc_for_decode covers them too.
+        strip_beam_tail(self)
+        append_beam_tail(self)
+
+        # input_ids is set at end of previous run_batch (placeholder for
+        # overlap; next_token_ids cast for non-overlap).
+
+        if self.model_config.is_encoder_decoder:
+            self.prepare_encoder_info_decode()
+
+        # Allocate memory (DSV4-NPU c{4,128}_state alloc lens are computed inside
+        # the allocator, triggered from mem_cache/common.py.)
+        self.out_cache_loc = alloc_for_decode(self, token_per_req=1)
+
+        for req in self.reqs:
+            req.decode_batch_idx += 1
+
+        # New-tensor avoids racing model_worker_batch refs queued for
+        # overlap forward.
+        self.seq_lens = self.seq_lens + 1
+        self.seq_lens_cpu = self.seq_lens_cpu + 1
+        self.orig_seq_lens = self.orig_seq_lens + 1
+        # Sum is recomputed lazily by ForwardBatch.init_new.
+        self.seq_lens_sum = None
+
+        if self.hisparse_coordinator is not None:
+            self.hisparse_coordinator.map_last_loc_to_buffer(
+                self.seq_lens,
+                self.out_cache_loc,
+                self.req_pool_indices,
+                self.seq_lens_cpu,
+                self.req_pool_indices_cpu,
+            )
+
+        self.decode_tracking, self.state_track_metadata = prepare_decode_tracking(self)
+
+    def filter_batch(
+        self,
+        reqs_to_exclude: Optional[Union[Req, List[Req]]] = None,
+        keep_indices: Optional[List[int]] = None,
+    ):
+        strip_beam_tail(self)
+        if keep_indices is None:
+            if isinstance(reqs_to_exclude, Req):
+                reqs_to_exclude = [reqs_to_exclude]
+            elif reqs_to_exclude is None:
+                reqs_to_exclude = []
+            keep_indices = [
+                i
+                for i in range(len(self.reqs))
+                if not self.reqs[i].finished()
+                and not beam_launch_complete(self.reqs[i])
+                and self.reqs[i] not in reqs_to_exclude
+            ]
+
+        if keep_indices is None or len(keep_indices) == 0:
+            # Filter out all requests. Stale tensors are left as-is: is_empty()
+            # keys off reqs, so callers drop the batch before a forward reads them.
+            self.reqs = []
+            self._clear_tracking()
+            self.has_bidir_reqs = False
+            # Release the requests the decode rows hold.
+            self.decode_rows = None
+            self.return_hidden_states = False
+            self.return_hidden_states_mode = CaptureHiddenMode.NULL
+            return
+
+        if len(keep_indices) == len(self.reqs):
+            # No need to filter
+            return
+
+        keep_indices_device = direct_load_back_ints_to_device(
+            keep_indices, self.device, non_blocking=True
+        )
+
+        if self.model_config.is_encoder_decoder:
+            self.encoder_lens = self.encoder_lens[keep_indices_device]
+            self.encoder_lens_cpu = [self.encoder_lens_cpu[i] for i in keep_indices]
+
+        self.reqs = [self.reqs[i] for i in keep_indices]
+        if self.multimodal_inputs is not None:
+            self.multimodal_inputs = [self.multimodal_inputs[i] for i in keep_indices]
+        self.req_pool_indices = self.req_pool_indices[keep_indices_device]
+        self.req_pool_indices_cpu = self.req_pool_indices_cpu[keep_indices]
+        self.seq_lens = self.seq_lens[keep_indices_device]
+        self.orig_seq_lens = self.orig_seq_lens[keep_indices_device]
+        self.out_cache_loc = None
+        # Sum is recomputed lazily by ForwardBatch.init_new.
+        self.seq_lens_sum = None
+
+        if self.input_ids is not None:
+            self.input_ids = self.input_ids[keep_indices_device]
+        # Optional under no-verify-sync; resolve_seq_lens repopulates before forward.
+        if self.seq_lens_cpu is not None:
+            self.seq_lens_cpu = self.seq_lens_cpu[keep_indices]
+
+        self._clear_tracking()
+        self.pending_state_init = PendingStateInit()
+        self.return_logprob = any(req.return_logprob for req in self.reqs)
+        if self.return_logprob:
+            self.top_logprobs_nums = [self.top_logprobs_nums[i] for i in keep_indices]
+            self.token_ids_logprobs = [self.token_ids_logprobs[i] for i in keep_indices]
+        else:
+            self.top_logprobs_nums = None
+            self.token_ids_logprobs = None
+
+        self.has_grammar = any(req.grammar for req in self.reqs)
+        self.has_bidir_reqs = self.has_bidir_reqs and any(
+            req.bidir_prefix_len >= 0 for req in self.reqs
+        )
+        self.return_hidden_states_mode = get_batch_return_hidden_states_mode(self.reqs)
+        self.return_hidden_states = self.return_hidden_states_mode.need_capture()
+
+        if self.spec_info:
+            self.spec_info.filter_batch(
+                new_indices=keep_indices_device,
+                new_indices_cpu=keep_indices,
+            )
+
+    def _clear_tracking(self) -> None:
+        self.state_track_metadata = EMPTY_TRACKING
+        self.decode_tracking = None
+
+    def merge_batch(self, other: ScheduleBatch):
+        self._clear_tracking()
+        self._merge_rows(other)
+
+    def _merge_rows(self, other: ScheduleBatch) -> None:
+        """Merge membership after the caller has prepared or dropped tracking."""
+        strip_beam_tail(self)
+        strip_beam_tail(other)
+
+        # Encoder-decoder infos
+        if self.model_config.is_encoder_decoder:
+            self.encoder_lens = torch.cat([self.encoder_lens, other.encoder_lens])
+            self.encoder_lens_cpu = self.encoder_lens_cpu + other.encoder_lens_cpu
+        self.req_pool_indices = torch.cat(
+            [self.req_pool_indices, other.req_pool_indices]
+        )
+        self.req_pool_indices_cpu = torch.cat(
+            [self.req_pool_indices_cpu, other.req_pool_indices_cpu]
+        )
+        self.seq_lens = torch.cat([self.seq_lens, other.seq_lens])
+        self.orig_seq_lens = torch.cat([self.orig_seq_lens, other.orig_seq_lens])
+        self.out_cache_loc = None
+        # Sum is recomputed lazily by ForwardBatch.init_new.
+        self.seq_lens_sum = None
+        # Cat only when both sides hold a real token tensor; otherwise drop to
+        # None and let resolve_forward_inputs rebuild from the merged
+        # req_pool_indices. Mismatch arises e.g. with spec_v1, which keeps its
+        # tensor while a relay-staged side is None -- there the worker rebuilds.
+        if self.input_ids is not None and other.input_ids is not None:
+            self.input_ids = torch.cat([self.input_ids, other.input_ids])
+        else:
+            self.input_ids = None
+        # Optional under no-verify-sync; drop the mirror if either side absent.
+        if self.seq_lens_cpu is None or other.seq_lens_cpu is None:
+            self.seq_lens_cpu = None
+        else:
+            self.seq_lens_cpu = torch.cat([self.seq_lens_cpu, other.seq_lens_cpu])
+        if self.return_logprob and other.return_logprob:
+            self.top_logprobs_nums = self.top_logprobs_nums + other.top_logprobs_nums
+            self.token_ids_logprobs = self.token_ids_logprobs + other.token_ids_logprobs
+        elif self.return_logprob:
+            self.top_logprobs_nums = self.top_logprobs_nums + [0] * len(other.reqs)
+            self.token_ids_logprobs = self.token_ids_logprobs + [None] * len(other.reqs)
+        elif other.return_logprob:
+            self.top_logprobs_nums = [0] * len(self.reqs) + other.top_logprobs_nums
+            self.token_ids_logprobs = [None] * len(self.reqs) + other.token_ids_logprobs
+        self.reqs = self.reqs + other.reqs
+        if self.multimodal_inputs is not None:
+            self.multimodal_inputs = self.multimodal_inputs + other.multimodal_inputs
+
+        self.return_logprob = self.return_logprob or other.return_logprob
+        self.has_grammar = self.has_grammar or other.has_grammar
+        self.has_bidir_reqs = self.has_bidir_reqs or other.has_bidir_reqs
+        self.return_hidden_states_mode = max(
+            self.return_hidden_states_mode, other.return_hidden_states_mode
+        )
+        self.return_hidden_states = self.return_hidden_states_mode.need_capture()
+        self.is_prefill_only = self.is_prefill_only and other.is_prefill_only
+
+        if self.spec_info:
+            self.spec_info.merge_batch(other.spec_info)
+
+    def copy(self):
+        # Only contain fields that will be used by process_batch_result.
+        # Shallow-copy the reqs list as a defensive snapshot. filter_batch and
+        # merge_batch historically mutated the list in place; they now rebind
+        # new lists, but the slice stays so this snapshot never aliases the
+        # original.
+        return ScheduleBatch(
+            reqs=self.reqs[:],
+            dllm_config=self.dllm_config,
+            launched_reqs=self.launched_reqs,
+            chunked_req=self.chunked_req,
+            pp_linker_load=self.pp_linker_load,
+            extend_lens=self.extend_lens,
+            prefix_lens=self.prefix_lens,
+            req_to_token_pool=self.req_to_token_pool,
+            token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
+            req_pool_indices=self.req_pool_indices,
+            req_pool_indices_cpu=self.req_pool_indices_cpu,
+            model_config=self.model_config,
+            forward_mode=self.forward_mode,
+            out_cache_loc=self.out_cache_loc,
+            return_logprob=self.return_logprob,
+            has_grammar=self.has_grammar,
+            has_bidir_reqs=self.has_bidir_reqs,
+            return_hidden_states=self.return_hidden_states,
+            return_hidden_states_mode=self.return_hidden_states_mode,
+            decoding_reqs=self.decoding_reqs,
+            spec_algorithm=self.spec_algorithm,
+            spec_info=self.spec_info,
+            dp_spec_prefill_coordination_metadata=self.dp_spec_prefill_coordination_metadata,
+            dp_spec_prefill_coordination_applied=self.dp_spec_prefill_coordination_applied,
+            dp_spec_prefill_coordination_prefills=self.dp_spec_prefill_coordination_prefills,
+            global_num_tokens=self.global_num_tokens,
+            global_num_tokens_for_logprob=self.global_num_tokens_for_logprob,
+            can_run_decode_cuda_graph=self.can_run_decode_cuda_graph,
+            can_run_dp_draft_cuda_graph=self.can_run_dp_draft_cuda_graph,
+            can_run_dp_prefill_cuda_graph=self.can_run_dp_prefill_cuda_graph,
+            dp_prefill_cuda_graph_max_prefix_len=self.dp_prefill_cuda_graph_max_prefix_len,
+            is_extend_in_batch=self.is_extend_in_batch,
+            is_prefill_only=self.is_prefill_only,
+            seq_lens_cpu=self.seq_lens_cpu,
+            state_track_metadata=self.state_track_metadata,
+            decode_tracking=self.decode_tracking,
+            dp_cooperation_info=self.dp_cooperation_info,
+            dp_balance_stats=self.dp_balance_stats,
+            prefill_stats=self.prefill_stats,
+            forward_iter=self.forward_iter,
+            launch_ts=self.launch_ts,
+            after_idle_gap=self.after_idle_gap,
+            dp_step_id=self.dp_step_id,
+            extend_num_tokens=self.extend_num_tokens,
+        )
+
+    def maybe_evict_swa(self) -> None:
+        retire_batch_windows(self)
+
+    def __str__(self):
+        return (
+            f"ScheduleBatch(forward_mode={self.forward_mode.name if self.forward_mode else 'None'}, "
+            f"#req={(len(self.reqs))})"
+        )
+
+
+@lru_cache(maxsize=None)
+def schedule_batch_field_names(cls: type) -> Tuple[str, ...]:
+    """The dataclass field names of a ScheduleBatch class, computed once."""
+    return tuple(f.name for f in dataclasses.fields(cls))
+
+
+@lru_cache(maxsize=None)
+def _schedule_batch_field_getter(cls: type):
+    return operator.itemgetter(*schedule_batch_field_names(cls))
+
+
+def schedule_batch_field_values(batch: ScheduleBatch) -> tuple:
+    """Every field value of ``batch``, in field order (the per-step snapshot of the
+    overlap scheduler), read in one C-level call."""
+    try:
+        return _schedule_batch_field_getter(type(batch))(batch.__dict__)
+    except KeyError:
+        # A field never assigned on this instance reads as None.
+        fields = batch.__dict__
+        names = schedule_batch_field_names(type(batch))
+        return tuple(fields.get(name) for name in names)
+
+
+class DecodePressure(msgspec.Struct, frozen=True):
+    """Provisional decode pressure before victim selection."""
+
+    batch: ScheduleBatch
+    initial_bs: int
+    kv_full: bool
+    forced: bool
+
+
+class NextBatchPlan(msgspec.Struct):
+    batch_to_run: Optional[ScheduleBatch]
+    running_batch: ScheduleBatch
