@@ -256,7 +256,15 @@ def allocate_ple_host_table(
             f"unknown PLE offload backend {backend!r}; choose from {PLE_OFFLOAD_BACKENDS}"
         )
     if backend == "pinned":
-        if torch.version.cuda is not None:
+        # Mars HTHPCC: torch.version.cuda is set (CUDA-compat build), but the
+        # CUDA host-alloc path below needs libcudart, which this stack does not
+        # ship (hpcc provides libruntime_cu, and sglang's CudaRTLibrary cannot
+        # load it -> "libcudart is not loaded" assertion). Route hpcc to torch's
+        # pin_memory path instead; it pins through torch's own CUDA-compat
+        # runtime and yields the same page-locked host pointer the PLE gather
+        # kernel needs. (Hugepage/cudaHostAlloc micro-optimizations are skipped
+        # on hpcc; correctness is unaffected.)
+        if torch.version.cuda is not None and "mars" not in torch.__version__:
             if os.sysconf("SC_PAGESIZE") == _HUGEPAGE_BASE_PAGE:
                 table = _pinned_hugepage_table(shape, dtype)
                 if table is not None:
