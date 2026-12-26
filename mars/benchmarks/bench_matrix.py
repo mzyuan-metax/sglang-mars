@@ -430,6 +430,24 @@ def main():
             sys.exit(3)
 
     all_cells = []
+
+    def _dump():
+        # incremental write so partial results survive an interrupted run
+        with open(args.output_json, "w") as f:
+            json.dump(
+                {
+                    "model_path": args.model_path,
+                    "tp": args.tp,
+                    "gpu": args.gpu,
+                    "workload": args.workload,
+                    "vocab_size": vocab_size,
+                    "stream": args.stream,
+                    "cells": all_cells,
+                },
+                f,
+                indent=2,
+            )
+
     try:
         for C in concurrency:
             # prompts must be >= C so real concurrency reaches C (a cap below C
@@ -449,6 +467,7 @@ def main():
                     cell = run_cell_vlm(args.port, C, out_len, n, image_uri, args.stream, args.req_timeout)
                     cell["workload"] = "vlm"
                 all_cells.append(cell)
+                _dump()
                 print(
                     f"[bench] C={C} {in_len}x{out_len} "
                     f"out_tok_s={cell.get('output_tok_s')} req_s={cell.get('req_throughput')} "
