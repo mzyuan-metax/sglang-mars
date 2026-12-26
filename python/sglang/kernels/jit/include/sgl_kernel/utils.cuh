@@ -177,19 +177,21 @@ inline constexpr uint32_t kWarpSize = kWarpThreads;
  */
 template <uint32_t kNumThreads = kWarpThreads>
 SGL_DEVICE uint32_t get_lane_id() {
-#ifndef USE_ROCM
-  static_assert(kNumThreads <= 32 && host::is_pow2(kNumThreads));
-  uint32_t lane_id;
-  asm volatile("mov.u32 %0, %%laneid;" : "=r"(lane_id));
-  if constexpr (kNumThreads != 32) lane_id %= kNumThreads;
-  return lane_id;
-#else
+#if defined(USE_ROCM) || defined(__HPCC__)
   static_assert(kNumThreads <= 64 && host::is_pow2(kNumThreads));
   // AMD has no lane-id register: `__lane_id()` is computed from the exec mask as
   // a `v_mbcnt_lo`/`v_mbcnt_hi` pair, and the group mask is still needed on top.
   // Masking `threadIdx.x` -- already live in v0 -- is 2 instructions cheaper and
   // yields the same value (measured on gfx950, hipcc 7.0).
+  // Mars HTHPCC: the %%laneid PTX special register is unavailable here and the
+  // target uses 64-lane warps, so mask threadIdx.x the same way as the HIP path.
   return threadIdx.x % kNumThreads;
+#else
+  static_assert(kNumThreads <= 32 && host::is_pow2(kNumThreads));
+  uint32_t lane_id;
+  asm volatile("mov.u32 %0, %%laneid;" : "=r"(lane_id));
+  if constexpr (kNumThreads != 32) lane_id %= kNumThreads;
+  return lane_id;
 #endif
 }
 

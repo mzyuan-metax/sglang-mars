@@ -77,9 +77,14 @@ SGL_DEVICE void verify_penalties_commit_copies() {
 
 /// The division of torch.compile's `apply_scaling_penalties`, which is not IEEE-rounded.
 SGL_DEVICE float verify_penalties_div(float x, float y) {
+#if defined(__HPCC__)
+  // htcc rejects the "=f" asm output constraint; use standard division.
+  return x / y;
+#else
   float result;
   asm("div.full.f32 %0, %1, %2;" : "=f"(result) : "f"(x), "f"(y));
   return result;
+#endif
 }
 
 struct VerifyPenalty {

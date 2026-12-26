@@ -198,6 +198,9 @@ struct fast_mod_div_u32_t {
 SGL_DEVICE float rcp_nr_ftz(float x) {
 #ifdef USE_ROCM
   return x > 0.0f ? __frcp_rn(x) : 0.0f;
+#elif defined(__HPCC__)
+  // htcc rejects the "=f" asm output constraint; use software reciprocal.
+  return x > 0.0f ? 1.0f / x : 0.0f;
 #else
   const float sx = x > 0.0f ? x : 1.0f;
   float r;
