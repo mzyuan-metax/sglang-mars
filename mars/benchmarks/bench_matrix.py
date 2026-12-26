@@ -198,6 +198,7 @@ def chat_vlm(port, image_uri, prompt, out_len, timeout):
             "min_tokens": out_len,
             "temperature": 0.0,
             "stream": True,
+            "stream_options": {"include_usage": True},
         }
     ).encode()
     req = urllib.request.Request(
