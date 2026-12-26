@@ -28,10 +28,16 @@ resolution is native upstream in 1.0.1 — no port hack; see below.)
     `__HPCC__` software fallbacks: `kernels/jit/include/sgl_kernel/activation.cuh`
     (`ex2_approx_ftz`/`rcp_approx_ftz`/`tanh_approx`/`sqrt_approx_ftz`),
     `kernels/jit/csrc/moe/route_warp.cuh` (`ex2_approx_ftz`/`div_full`),
-    `kernels/jit/csrc/sampling/softmax.cuh` (`ex2_approx`), and
-    `kernels/jit/csrc/attention/qsa_indexer.cuh` (`eager_round` bf16/fp16). Note
+    `kernels/jit/csrc/sampling/softmax.cuh` (`ex2_approx`),
+    `kernels/jit/csrc/attention/qsa_indexer.cuh` (`eager_round` bf16/fp16),
+    `include/sgl_kernel/math.cuh` (`rcp_nr_ftz`), and
+    `kernels/jit/csrc/sampling/verify_penalties.cuh` (`verify_penalties_div`). Note
     `math.cuh`'s `fma_f32_bf16` is already gated by `SGL_ARCH_BLACKWELL_OR_GREATER` (false on
     the sm80-class target), so it needs no change.
+  - `include/sgl_kernel/utils.cuh` — `get_lane_id()` reads the `%%laneid` PTX special
+    register (unavailable here, and the target uses 64-lane warps); on hpcc it takes the
+    HIP-style `threadIdx.x % kNumThreads` path. Without this the JIT KV-cache / sampling
+    kernels fail to compile and sglang falls back (non-fatal, but slower).
   - `srt/layers/activation.py` — the JIT CUDA act-and-mul kernel relies on `%%laneid` warp PTX
     and a 32-thread warp model (target uses 64-thread warps); `_jit_act_supported` returns
     False on hpcc so activation routes to the hcoplib-backed `sgl_kernel` implementation.
