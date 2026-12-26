@@ -154,7 +154,7 @@ VLM 组：224×224 测试图 + 文本 prompt，OpenAI `/v1/chat/completions`，s
 | Qwen3.5-4B | 多模态 (qwen3_5) | ✅ | **完整基准**（text 24 + vlm 16 单元格） |
 | Qwen3-30B-A3B-AWQ | 纯文本 (qwen3_moe, AWQ) | ❌ | **AWQ Marlin 阻塞**：JIT Marlin 内核（repack + GEMM + template）依赖 64 位 `"l"` asm 约束，htcc 不支持（仅 32 位整数寄存器约束）。完整支持需 Marlin 内核移植（超出本轮范围）。 |
 | Qwen3.8-27B | 多模态 (qwen3_5, hybrid mamba) | ❌ | **tp=1 OOM**：27B 权重 51.75 GiB 加载后 `total_rest_memory=-5.28 GB`，hybrid mamba 状态缓存放不下。**tp=2 必需**（GPU1 被占）。 |
-| Qwen4-35B-A3B | 多模态 (qwen4_moe) | ❌ | **tp=2 必需**（~70 GB 权重 > 单卡 64 GiB）；GPU1 被外部 VLLM 占用。 |
+| Qwen4-35B-A3B | 多模态 (qwen4_moe) | ❌ | **tp=2 必需**（~70 GB 权重 > 单卡 64 GiB）。1.0.1 曾阻塞于两处缺陷：PLE host table（已修，pin_memory 路由）与单 CTA `moe_align` JIT 内核在 64-lane warp 上的前缀和错误（已修，32-lane 分段约定；详见 AGENTS.md）。修复后内核级验证通过（align 对拍 CPU 参考全 PASS；隔离 fused_moe 矩阵 4/9 崩溃 → 0/9 且数值 rel ≤ 0.6%）；服务端 e2e 复验排队中（GPU1 被外部 VLLM 占用）。 |
 | 所有 tp=2 | — | ⏸ | GPU1 全程被外部 VLLM 占用（`ht-smi` Process 段 PID 稳定）；按"遇占用则等待"纪律排队。 |
 
 **AWQ Marlin 缺口定性**：`sgl_kernel_jit_awq_marlin_repack` / Marlin GEMM 使用 `cp.async` +
@@ -169,7 +169,7 @@ VLM 组：224×224 测试图 + 文本 prompt，OpenAI `/v1/chat/completions`，s
 
 | 版本 | Qwen3.5-4B text | Qwen3.5-4B vlm | 其他模型 | 备注 |
 |---|---|---|---|---|
-| **1.0.1** | ✅ 完整 | ✅ 完整 | 阻塞（§5） | 本轮完成；移植 + bring-up + 三处 JIT 修复 |
+| **1.0.1** | ✅ 完整 | ✅ 完整 | Qwen4 根因已修（§5，服务端 e2e 复验排队）；Qwen3.8-27B tp=2 矩阵 3/24 单元格（余排队） | 本轮完成；移植 + bring-up + 三处 JIT 修复 + PLE/moe_align 两缺陷修复 |
 | 1.0.0 | ⏳ 待跑 | ⏳ 待跑 | — | 跨版本对照（Qwen3.5-4B 可行） |
 | 0.5.23 | ⏳ 待跑 | ⏳ 待跑 | — | 跨版本对照 |
 
