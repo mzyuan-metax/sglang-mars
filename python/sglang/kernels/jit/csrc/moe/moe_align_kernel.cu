@@ -65,7 +65,6 @@ __global__ void moe_align_single_cta_kernel(
   extern __shared__ int32_t buckets[];
   int32_t* warp_sums = buckets + blockDim.x;
   const int tid = threadIdx.x;
-  const unsigned mask = __ballot_sync(device::warp::kFullMask, true);
   const scalar_t expert = tid < numel ? topk_ids[tid] : scalar_t{};
   buckets[tid] = 0;
   __syncthreads();
@@ -90,17 +89,24 @@ __global__ void moe_align_single_cta_kernel(
   const uint32_t count = buckets[tid];
   const uint32_t divisor = block_size;
   const int blocks = (count + divisor - 1) / divisor;
-  const int lane = tid % warpSize;
-  const int warp = tid / warpSize;
-  const int num_warps = CEILDIV(blockDim.x, warpSize);
-  const int inclusive = device::warp::inclusive_sum(blocks, lane, mask);
-  if (lane == warpSize - 1 || tid == blockDim.x - 1) warp_sums[warp] = inclusive;
+  // 32-lane segment convention: the warp shuffles below run at width 32,
+  // which segments the target's 64-lane hardware warp into two independent
+  // halves. Deriving lane/warp from the hardware warpSize desynchronizes the
+  // scan from the shuffle segmentation and drops the lower half's contribution
+  // for every upper half (wrong prefix sums -> misplaced expert_ids /
+  // sorted_token_ids writes and a wrong padded-token count). This matches the
+  // WARP_SIZE (32) convention used by moe_align_block_size_kernel below.
+  const int lane = tid % WARP_SIZE;
+  const int warp = tid / WARP_SIZE;
+  const int num_warps = CEILDIV(blockDim.x, WARP_SIZE);
+  const int inclusive = device::warp::inclusive_sum<WARP_SIZE>(blocks, lane);
+  if (lane == WARP_SIZE - 1 || tid == blockDim.x - 1) warp_sums[warp] = inclusive;
   __syncthreads();
 
   // Warp zero scans the warp totals, including the last partial warp.
   if (warp == 0) {
     const int sum = lane < num_warps ? warp_sums[lane] : 0;
-    const int prefix = device::warp::inclusive_sum(sum, lane, mask);
+    const int prefix = device::warp::inclusive_sum<WARP_SIZE>(sum, lane);
     if (lane < num_warps) warp_sums[lane] = prefix;
   }
   __syncthreads();
