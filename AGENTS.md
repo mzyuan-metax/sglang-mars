@@ -50,6 +50,20 @@ resolution is native upstream in 1.0.1 — no port hack; see below.)
     symbol`). Gated with `__HPCC__` so hpcc falls back to the standard device math functions
     (`expf`/`log1pf`/`tanhf`/`erff`), which htcc provides natively. This unblocks the JIT
     activation module and thus full Qwen4-35B-A3B generation.
+  - `kernels/jit/csrc/moe/moe_align_kernel.cu` — the single-CTA `moe_align` kernel derived
+    lane/warp from the hardware `warpSize` (64 on this target) while its warp shuffles run at
+    width 32 (`kWarpThreads`), which segments each hardware warp into two independent halves.
+    The scan desynchronized from the shuffle segmentation: every upper half lost the lower
+    half's block-count contribution, so prefix sums, the padded-token total and the expert-map
+    offsets were wrong; `sorted_token_ids`/`expert_ids` were written to wrong positions,
+    leaving uninitialized gaps that fused_moe reads as garbage expert indices → OOB `B`
+    addresses → `cudaErrorIllegalAddress` on the first MoE forward (any MoE model; dense
+    models never hit the path). Fixed by deriving lane/warp from `WARP_SIZE` (32) and using
+    default-mask width-32 inclusive scans — the convention the multi-block kernel in the same
+    file already uses. Real-hardware verification: align outputs match a CPU reference for
+    E ∈ {64, 128, 192, 256, 384, 512} (previously wrong for all); the isolated fused_moe
+    matrix went from 4/9 faulting shapes to 0/9 with numerics within bf16 tolerance
+    (rel ≤ 0.6% vs an fp32 reference).
 
 - **Low-shared-memory attention (64 KB/block).** The target reports compute capability 8.0 but
   provides only 64 KB shared memory per block (NVIDIA sm80 has 160 KB+). hpcc-gated branches
@@ -137,7 +151,7 @@ Verified on Mars-series hardware (HPCC SDK 3.10.2.6, torch 2.13.0+mars3.10.2.6, 
 | model | config | stage | result |
 |---|---|---|---|
 | Qwen3.5-4B (hybrid GDN, bf16) | tp=1 | dependency install / `import sglang` / `http_server` / launch / model load / `/generate` / `/v1/chat/completions` | PASS — coherent, deterministic at temp 0 |
-| Qwen4-35B-A3B (MoE 256 experts + GDN + QSA, bf16, 106 GB) | tp=2 | Qwen4 config mapping / model load / `/generate` / `/v1/chat/completions` | PASS — coherent, factually correct |
+| Qwen4-35B-A3B (MoE 256 experts + GDN + QSA, bf16, 106 GB) | tp=2 | Qwen4 config mapping / model load / `/generate` / `/v1/chat/completions` | 1.0.0 line: PASS — coherent, factually correct. 1.0.1/main line: initially blocked by two defects — the PLE host table (fixed: pin_memory routing) and the single-CTA `moe_align` warp-scan defect (fixed: 32-lane segment convention, see above); kernel-level verification passed, server e2e re-verification queued on dual-GPU availability |
 
 Qwen3.5-4B generation is verified working: `/generate` and the OpenAI chat endpoint return
 coherent completions. The forward exercises the triton-mars kernels (attention / GDN linear
@@ -152,6 +166,18 @@ France is" → " Paris. The capital of Germany is Berlin. ..."). The last blocke
 activation kernel referencing the NVIDIA libdevice symbol `__nv_erff` (used by GELU), which the
 htcc runtime does not export (`lld: undefined protected symbol`) — was resolved by gating the
 `libdevice::` helpers with `__HPCC__` so they use the standard device math functions (see above).
+
+On the **1.0.1/main line** the same model initially failed two steps later: the server started
+but the first MoE forward died with `cudaErrorIllegalAddress` (tp=2 only; tp=1 does not fit the
+106 GB checkpoint). Two defects were found and fixed — (1) the PLE host table was allocated on
+a device the hpcc routing did not accept (fixed by routing to `torch.empty(pin_memory=True)`),
+and (2) the single-CTA `moe_align` JIT kernel computed wrong block prefix sums on 64-lane
+warps, corrupting `expert_ids`/`sorted_token_ids` so fused_moe read out-of-bounds expert
+weights (fixed with the 32-lane segment convention, see above). The defect was isolated to
+`moe_align` with a standalone harness (align outputs vs a CPU reference) before the fix;
+after it, the isolated fused_moe matrix (9 shapes incl. the tp=2 shard shape E=256/N=256)
+runs fault-free and matches an fp32 reference within bf16 tolerance. Server e2e re-verification
+is queued on dual-GPU availability (an external service held GPU 1 during the fix session).
 
 Required runtime settings (environment/integration issues, not kernel defects):
 
@@ -188,6 +214,7 @@ use bracket-trick patterns (`launch_[s]erver`) or kill by explicit PID.
 | 2026-12-25 | Pre-push full-tree audit (audit.sh) | known-false-positive released | 1 hit, upstream pre-existing content: a libx264 video-codec constant in an upstream multimodal test file (natural word, not a GPU model); upstream test file not rewritten (fidelity principle). New mars/ files and READMEs: zero hits |
 | 2026-12-25 | Four-state lists added | in place | `mars/reports/service-api-coverage.md` (3/3=100% gate-probed surface; /get_model_info, /v1/completions, multimodal ⏳) + `mars/reports/api-coverage.md` (hcoplib namespace 5/5=100% + triton 16/16 corroboration); README bilingual ten sections |
 | 2026-12-26 | v1.0.1 branch audit (audit.sh) | known-false-positive released | 3 hits, all upstream pre-existing: (1) README.upstream.md vendor name in the upstream integration list (fidelity principle, not rewritten); (2) a Grafana admin-password placeholder in monitoring docs (documentation example, not a credential); (3) the same libx264 video-codec constant in a test file (as 12-25). CI files removed (.github/, .pre-commit-config.yaml). Audit-log wording paraphrased to avoid quoting the flagged strings (self-reference cleanup). |
+| 2026-12-26 | Qwen4-35B-A3B tp=2 first-forward `cudaErrorIllegalAddress` root cause | **FIXED (kernel level)** | Single-CTA `moe_align` JIT kernel: hardware `warpSize` (64) lane/warp math vs width-32 shuffle segmentation → wrong prefix sums → corrupt `expert_ids`/`sorted_token_ids` → OOB expert-weight reads in fused_moe. Fix: 32-lane segment convention (same file's multi-block kernel convention). Verified: align vs CPU reference PASS for E ∈ {64,…,512} (was FAIL for all); isolated fused_moe matrix 4/9 faulting → 0/9, numerics rel ≤ 0.6% vs fp32 reference. Server e2e queued (external service held GPU 1). |
 
 ## License
 
