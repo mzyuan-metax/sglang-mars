@@ -432,10 +432,10 @@ def main():
     all_cells = []
     try:
         for C in concurrency:
-            # Time-bounded prompts: low concurrency is sequential (few prompts
-            # suffice for latency/TTFT); high concurrency needs more for stable
-            # throughput. Cap at 64 to bound the longest cells.
-            n = args.n_prompts if args.n_prompts > 0 else max(8, min(64, C * 2))
+            # prompts must be >= C so real concurrency reaches C (a cap below C
+            # would silently under-run the requested concurrency). 2 waves for
+            # stable throughput, capped at 256 to bound the longest cells.
+            n = args.n_prompts if args.n_prompts > 0 else max(8, min(C * 2, 256))
             for (in_len, out_len) in lengths:
                 t_cell = time.time()
                 if args.workload == "text":
