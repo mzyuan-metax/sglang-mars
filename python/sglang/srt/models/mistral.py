@@ -188,4 +188,7 @@ class Mistral3ForConditionalGeneration(LlavaForConditionalGeneration):
         return super().load_weights(normalize(weights))
 
 
-EntryClass = [MistralForCausalLM, Mistral3ForConditionalGeneration]
+EntryClass = [
+    MistralForCausalLM,
+    Mistral3ForConditionalGeneration,
+]

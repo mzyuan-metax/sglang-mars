@@ -66,6 +66,11 @@ _jit_act_max_vec_bytes: Optional[int] = None
 
 def _jit_act_supported(out: torch.Tensor) -> bool:
     global _jit_act_max_vec_bytes
+    if "mars" in torch.__version__:
+        # Mars HTHPCC: the JIT act-and-mul kernel embeds NVIDIA warp-32
+        # assumptions (%%laneid PTX) and is incompatible with the 64-lane
+        # warp, so route to the hcoplib-provided sgl_kernel implementation.
+        return False
     if _jit_act_max_vec_bytes is None:
         _jit_act_max_vec_bytes = current_arch().cuda.max_vec_bytes
     return out.shape[-1] % (_jit_act_max_vec_bytes // out.dtype.itemsize) == 0

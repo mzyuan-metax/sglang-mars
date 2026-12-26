@@ -26,6 +26,7 @@ from sglang.kernels.jit.utils.arch import CompileArch, get_compile_arch
 from sglang.kernels.jit.utils.common import (
     cache_once,
     is_hip_runtime,
+    is_hpcc_runtime,
     is_sail_runtime,
     rocm_gcn_arch_name,
 )
@@ -271,6 +272,12 @@ def base_link_flags(*, with_device: bool) -> List[str]:
         ]
     if is_hip_runtime():
         return flags + [f"-L{rocm_home()}/lib", "-lamdhip64"]
+    if is_hpcc_runtime():
+        # Mars HTHPCC: link the CUDA-compat runtime (libruntime_cu.so) shipped
+        # with the hpcc SDK instead of NVIDIA's libcudart (which does not exist
+        # on this stack).
+        hpcc_home = os.environ.get("HPCC_PATH") or "/opt/hpcc"
+        return flags + [f"-L{hpcc_home}/lib", "-lruntime_cu"]
     return flags + [f"-L{cuda_lib_dir()}", _cudart_link_flag()]
 
 

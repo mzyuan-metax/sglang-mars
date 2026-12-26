@@ -47,6 +47,7 @@ _is_hip = is_hip()
 _is_gfx1250 = _is_hip and is_gfx1250_supported()
 # ROCm stage 2 tree-merges up to this many FP32 values (splits x padded head dim)
 STAGE2_TREE_MAX_ELEMENTS = 16384
+_is_hpcc = "mars" in torch.__version__
 
 logger = logging.getLogger(__name__)
 
@@ -904,7 +905,7 @@ def _decode_grouped_att_m_fwd(
     forced_kv_splits: int = 0,
     uneven_batch=None,
 ):
-    BLOCK = 32
+    BLOCK = 16 if _is_hpcc else 32
     Lk = k_buffer.shape[-1]
     Lv = v_buffer.shape[-1]
 
@@ -936,6 +937,10 @@ def _decode_grouped_att_m_fwd(
     extra_kargs = {}
     num_stages = 2
     num_warps = 4
+    if _is_hpcc:
+        # Mars HTHPCC: 64KB shared memory per block (vs 160KB+ on NVIDIA sm80);
+        # a single pipeline stage keeps the grouped decode tiles within the limit.
+        num_stages = 1
     if _is_hip:
         # https://rocm.docs.amd.com/en/docs-6.2.0/how-to/llm-fine-tuning-optimization/optimizing-triton-kernel.html
         # https://github.com/triton-lang/triton/blob/main/third_party/amd/backend/compiler.py

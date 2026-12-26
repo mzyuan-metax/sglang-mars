@@ -186,6 +186,12 @@ def is_sail_runtime() -> bool:
     )
 
 
+def is_hpcc_runtime() -> bool:
+    # Mars HTHPCC: the torch build carries the "+mars<SDK>" suffix. The htcc
+    # compile layer gates hpcc compatibility handling on this predicate.
+    return "mars" in torch.__version__
+
+
 _REGISTERED_CLASSES: Dict[type, type] = {}
 
 

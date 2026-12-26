@@ -25,9 +25,14 @@ namespace device::ptx {
 
 /// \brief Approximate 2^x, flush-to-zero; 2^-inf is 0.
 SGL_DEVICE float ex2_approx(float x) {
+#if !defined(__HPCC__)
   float y;
   asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
   return y;
+#else
+  // htcc rejects the "=f" asm output constraint; use the software exp2.
+  return exp2f(x);
+#endif
 }
 
 /// \brief Makes this thread's `mbarrier.init` visible to the cluster without a `MEMBAR.GPU`.

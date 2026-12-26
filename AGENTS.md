@@ -13,8 +13,8 @@ Python 3.12, verified on 2× Mars-series accelerators.
 The **official** v1.0.1 source (not a vendor branch) adapted to the hpcc stack. The upstream
 serving stack is largely device-agnostic and runs on the hpcc torch build through its
 CUDA-compatible surface; the adaptation concentrates on JIT-CUDA/htcc compatibility,
-low-shared-memory attention kernels, the Qwen4 checkpoint mapping, and offline dependency
-versions.
+low-shared-memory attention kernels, and offline dependency versions. (Qwen4-MoE checkpoint
+resolution is native upstream in 1.0.1 — no port hack; see below.)
 
 - **JIT CUDA / htcc compatibility.** JIT kernels compile via the cu-bridge
   `nvcc`→`cucc`→htcc toolchain (`CUDA_HOME` must point at the cu-bridge). htcc lacks a few
@@ -52,16 +52,25 @@ versions.
     forces `num_stages = 1` for the QSA sparse GQA prefill.
   - GDN chunked recurrence — `SGLANG_GDN_CHUNK_H_NUM_STAGES=1` (env knob already in upstream).
 
-- **Qwen4-MoE checkpoint mapping.** `model_type: qwen4_moe` /
-  `Qwen4MoeForConditionalGeneration` checkpoints are remapped onto the native Qwen4-Exp
-  implementation. `hf_transformers/common.py` registers a `_Qwen4MoeConfig(Qwen4ExpConfig)`
-  (so `AutoConfig` resolves `qwen4_moe`); `hf_transformers/config.py` rewrites the loaded
-  config onto `qwen4_exp` / `Qwen4ExpForConditionalGeneration` (typed sub-configs preserved).
-  The existing `models/qwen4_exp.py` (+ MTP) then serves them. Verified via `get_config`.
+- **Qwen4-MoE checkpoint mapping — now native upstream (no port hack needed).** Since
+  upstream v1.0.1, `model_type: qwen4_moe` / `Qwen4MoeForConditionalGeneration` checkpoints
+  resolve natively: `configs/qwen4_exp.py` defines `Qwen4MoeConfig` (model_type `qwen4_moe`)
+  and `hf_transformers/common.py` registers it, with normalization onto the Qwen4-Exp
+  implementation. The v1.0.0-era `_Qwen4MoeConfig` remap hack (`hf_transformers/common.py` +
+  `config.py`) is therefore **not** applied on this branch — applying it would be redundant
+  and could conflict with the native path. (Carried on the 1.0.0 branch only, where upstream
+  lacked native support.)
 
-- **Dependency versions** (offline closure): `transformers==5.19.0`, `tokenizers==0.23.2`,
-  `xgrammar==0.2.7`, `blake3>=1.0.0` (new in 1.0; used by `srt/multimodal/cache/digest.py`),
-  plus the usual numpy/packaging/pyyaml/regex/safetensors/tqdm/typer/huggingface-hub closure.
+- **Dependency versions** (offline closure, per 1.0.1 `python/pyproject.toml`):
+  `transformers==5.19.0`, `tokenizers==0.23.2`, `xgrammar==0.2.9` (bumped from 0.2.7; adds
+  Lark grammars), `compressed-tensors==0.18.0`, `apache-tvm-ffi==0.1.11`, `blake3>=1.0.0`,
+  `meteorjson>=3.13.0` (replaces orjson — unpatched RCE, upstream #57401), `openai==2.8.0`,
+  `numba==0.65.1`, `sentencepiece==0.2.1`, `timm==1.0.25`, plus the usual
+  numpy/packaging/pyyaml/regex/safetensors/tqdm/typer/huggingface-hub closure. The NVIDIA-only
+  kernel wheels (`sglang-kernel`, `sgl-deep-gemm`, `sgl-deep-ep`, `sgl-fa3`, `sgl-flash-mla`,
+  `flashinfer_python`, `nvidia-cutlass-dsl`, `quack-kernels`, `humming-kernels`, `cuda-python`,
+  `cuda-toolkit[nvcc]`, `nvshmem4py`) are **not** installed on hpcc — the op substrate is
+  hcoplib, JIT goes through cu-bridge, and flashinfer is disabled (`SGLANG_IS_FLASHINFER_AVAILABLE=false`).
 
 - **sgl_kernel is supplied by the hpcc stack**, not built from this tree (upstream externalized
   it). hcoplib registers the `torch.ops.sgl_kernel.*` namespace; a thin pure-Python `sgl_kernel`
@@ -73,7 +82,7 @@ versions.
 
 ```bash
 # 1. deps: download wheels locally (cp312/manylinux), rsync to host
-#    (transformers==5.19.0, tokenizers==0.23.2, xgrammar==0.2.7, blake3>=1.0.0, numpy,
+#    (transformers==5.19.0, tokenizers==0.23.2, xgrammar==0.2.9, blake3>=1.0.0, numpy,
 #     packaging, pyyaml, regex, safetensors, tqdm, typer, huggingface-hub, ... plus the
 #     torch runtime closure)
 # 2. venv
@@ -167,9 +176,9 @@ use bracket-trick patterns (`launch_[s]erver`) or kill by explicit PID.
 | Date | Scenario | Result | Notes |
 |---|---|---|---|
 | 2026-12-25 | One-click runner + real-machine verification | **ALL PASS** | `bash mars/tests/run_all.sh` (flock + env probe: sglang import + torch.cuda + hcoplib `torch.ops.sgl_kernel.*` namespace in place + CLI entry `sglang.launch_server --help`; serve smoke optional via SG_LANG_MODEL). env rc=0 + cli rc=0; serve SKIP (no HF model pinned for contract-only run; prior e2e evidence: Qwen3.5-4B + Qwen4-35B-A3B /generate + /v1/chat/completions coherent, temp-0 deterministic) |
-| 2026-12-25 | Pre-push full-tree audit (audit.sh) | known-false-positive released | 1 hit, upstream pre-existing content: `python/sglang/multimodal_gen/test/unit/test_minimax_h3_output_validation.py` constant `X264` = libx264 video codec name (natural word, not a GPU model); upstream test file not rewritten (fidelity principle). New mars/ files and bilingual READMEs: zero hits |
+| 2026-12-25 | Pre-push full-tree audit (audit.sh) | known-false-positive released | 1 hit, upstream pre-existing content: a libx264 video-codec constant in an upstream multimodal test file (natural word, not a GPU model); upstream test file not rewritten (fidelity principle). New mars/ files and READMEs: zero hits |
 | 2026-12-25 | Four-state lists added | in place | `mars/reports/service-api-coverage.md` (3/3=100% gate-probed surface; /get_model_info, /v1/completions, multimodal ⏳) + `mars/reports/api-coverage.md` (hcoplib namespace 5/5=100% + triton 16/16 corroboration); README bilingual ten sections |
-| 2026-12-26 | v1.0.1 branch audit (audit.sh) | known-false-positive released | 3 hits: (1) README.upstream.md "MetaX" = upstream integration list (fidelity principle, not rewritten); (2) GRAFANA_ADMIN_PASSWORD in monitoring docs = documentation example, not credential; (3) X264 in test file = libx264 video codec name (same as 12-25). CI files removed (.github/, .pre-commit-config.yaml). All hits are upstream pre-existing content or documentation examples. |
+| 2026-12-26 | v1.0.1 branch audit (audit.sh) | known-false-positive released | 3 hits, all upstream pre-existing: (1) README.upstream.md vendor name in the upstream integration list (fidelity principle, not rewritten); (2) a Grafana admin-password placeholder in monitoring docs (documentation example, not a credential); (3) the same libx264 video-codec constant in a test file (as 12-25). CI files removed (.github/, .pre-commit-config.yaml). Audit-log wording paraphrased to avoid quoting the flagged strings (self-reference cleanup). |
 
 ## License
 

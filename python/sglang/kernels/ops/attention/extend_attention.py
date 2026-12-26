@@ -34,6 +34,7 @@ from sglang.srt.utils import is_gfx95_supported, is_gfx1250_supported, is_hip
 _is_hip = is_hip()
 _is_gfx95 = _is_hip and is_gfx95_supported()
 _is_gfx1250 = _is_hip and is_gfx1250_supported()
+_is_hpcc = "mars" in torch.__version__
 
 logger = logging.getLogger(__name__)
 
@@ -114,7 +115,17 @@ def _get_block_sizes_for_extend_attention(Lq: int, Lv: int):
             num_warps = 4
     else:
         arch = current_arch()
-        if arch.is_sm(12):
+        if _is_hpcc:
+            # Mars HTHPCC: 64KB shared memory per block (vs 160KB+ on NVIDIA sm80).
+            # K/V tiles scale with BLOCK_N * head_dim; halve BLOCK_N vs the sm80
+            # defaults so the tiles fit within 64KB.
+            if Lq <= 128:
+                BLOCK_M, BLOCK_N = (64, 64)
+            elif Lq <= 256:
+                BLOCK_M, BLOCK_N = (64, 32)
+            else:
+                BLOCK_M, BLOCK_N = (32, 32)
+        elif arch.is_sm(12):
             # sm120 workstation Blackwell architecture (RTX Pro 6000) has a much smaller shared memory size (100K)
             if Lq <= 128:
                 BLOCK_M, BLOCK_N = (64, 128)
@@ -159,7 +170,7 @@ def _get_block_sizes_for_extend_attention(Lq: int, Lv: int):
             # Older architectures
             BLOCK_M, BLOCK_N = (64, 64) if Lq <= 128 else (32, 32)
 
-        num_warps = 4 if Lq <= 64 else 8
+        num_warps = 4 if (_is_hpcc or Lq <= 64) else 8
 
     return BLOCK_DMODEL, BLOCK_DPE, BLOCK_DV, BLOCK_M, BLOCK_N, num_warps
 

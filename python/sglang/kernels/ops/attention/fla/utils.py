@@ -289,7 +289,13 @@ def _check_platform() -> Literal["nvidia", "amd", "intel", "musa"]:
 # For AMD GPUs, the triton backend is 'hip', while for Nvidia GPUs, the triton backend is 'cuda'.
 # However, the torch backend is 'cuda' for both Nvidia and AMD GPUs.
 # Therefore, we need to check the triton backend to determine the actual GPU vendor.
-device = get_available_device() if get_available_device() != "hip" else "cuda"
+# On Mars HTHPCC the triton (mars) backend reports 'hpcc' while the torch backend
+# is still 'cuda', so map it onto 'cuda' here (vendor detection stays in _check_platform).
+device = (
+    get_available_device()
+    if get_available_device() not in ("hip", "hpcc")
+    else "cuda"
+)
 device_torch_lib = getattr(torch, device)
 device_platform = _check_platform()
 

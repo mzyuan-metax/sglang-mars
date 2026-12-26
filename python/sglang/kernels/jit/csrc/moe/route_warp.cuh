@@ -30,16 +30,26 @@ namespace sglang {
 namespace device::route_warp::ptx {
 
 SGL_DEVICE float ex2_approx_ftz(float x) {
+#if !defined(__HPCC__)
   float y;
   asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
   return y;
+#else
+  // htcc rejects the "=f" asm output constraint; use the software exp2.
+  return exp2f(x);
+#endif
 }
 
 // a * rcp(b), with b rescaled when it is subnormal or above 2^126.
 SGL_DEVICE float div_full(float a, float b) {
+#if !defined(__HPCC__)
   float y;
   asm("div.full.f32 %0, %1, %2;" : "=f"(y) : "f"(a), "f"(b));
   return y;
+#else
+  // htcc rejects the "=f" asm output constraint; use standard division.
+  return a / b;
+#endif
 }
 
 }  // namespace device::route_warp::ptx

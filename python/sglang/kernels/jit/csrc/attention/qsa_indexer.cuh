@@ -27,7 +27,7 @@ SGL_DEVICE float eager_round(float x) {
 
 template <>
 SGL_DEVICE float eager_round<bf16_t>(float x) {
-#ifndef USE_ROCM
+#if !defined(USE_ROCM) && !defined(__HPCC__)
   uint16_t u;
   asm("cvt.rn.bf16.f32 %0, %1;" : "=h"(u) : "f"(x));
   return __bfloat162float(__ushort_as_bfloat16(u));
@@ -38,7 +38,7 @@ SGL_DEVICE float eager_round<bf16_t>(float x) {
 
 template <>
 SGL_DEVICE float eager_round<fp16_t>(float x) {
-#ifndef USE_ROCM
+#if !defined(USE_ROCM) && !defined(__HPCC__)
   uint16_t u;
   asm("cvt.rn.f16.f32 %0, %1;" : "=h"(u) : "f"(x));
   return __ushort_as_half(u);

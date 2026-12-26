@@ -19,7 +19,7 @@ from sglang.srt.models.llava import (
     LlavaQwenForCausalLM,
 )
 from sglang.srt.models.llavavid import LlavaVidForCausalLM
-from sglang.srt.models.mistral import Mistral3ForConditionalGeneration
+import sglang.srt.models.mistral as _m3
 from sglang.srt.multimodal.media_budget import decoding_admitted_media
 from sglang.srt.multimodal.media_io import (
     CLIENT_MEDIA_EXCEPTIONS,
@@ -300,7 +300,7 @@ class LlavaMultimodalProcessor(BaseMultimodalProcessor):
     constructing this class returns an instance of that processor.
     """
 
-    models = [LlavaForConditionalGeneration, Mistral3ForConditionalGeneration]
+    models = [LlavaForConditionalGeneration, _m3.Mistral3ForConditionalGeneration]
 
     @staticmethod
     def _get_sgl_processor_cls(model_type: str):

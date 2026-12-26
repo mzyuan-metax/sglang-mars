@@ -19,6 +19,7 @@ from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils.common import (
     cache_once,
     is_hip_runtime,
+    is_hpcc_runtime,
     is_musa_runtime,
     is_sail_runtime,
     rocm_gcn_arch_name,
@@ -203,6 +204,10 @@ def get_default_target_flags(
         ]
         if is_sail_runtime():
             flags.append("-DUSE_SAIL=1")
+        if is_hpcc_runtime():
+            # htcc does not recognize the CUDA __grid_constant__ qualifier used
+            # by the JIT kernels; map it to nothing so they compile on hpcc.
+            flags.append("-D__grid_constant__=")
         return flags
 
 

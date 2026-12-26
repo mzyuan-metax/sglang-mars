@@ -30,7 +30,13 @@ def _get_best_config(total_q: int):
     if is_batch_invariant_mode_enabled():
         return (32, 4, 2)
     table = _H20_CONFIGS if "H20" in torch.cuda.get_device_name(0) else _L20_CONFIGS
-    return next(cfg for limit, cfg in table if total_q <= limit)
+    block_n, warps, stages = next(cfg for limit, cfg in table if total_q <= limit)
+    if "mars" in torch.__version__:
+        # Mars HTHPCC: 64KB shared memory per block (vs 160KB+ on NVIDIA sm80).
+        # Cap the KV tile at 32 and use a single pipeline stage so the QSA
+        # sparse GQA prefill kernel fits within the shared-memory limit.
+        return min(block_n, 32), warps, 1
+    return block_n, warps, stages
 
 
 @triton.jit

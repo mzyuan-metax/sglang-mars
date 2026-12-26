@@ -20,7 +20,7 @@
 
 #include <cmath>
 
-#if !defined(USE_ROCM) && !defined(USE_SAIL)
+#if !defined(USE_ROCM) && !defined(USE_SAIL) && !defined(__HPCC__)
 extern "C" __device__ float __nv_expf(float);
 extern "C" __device__ float __nv_log1pf(float);
 extern "C" __device__ float __nv_tanhf(float);
@@ -35,10 +35,13 @@ namespace ptx {
 
 /// \brief ex2.approx.ftz.f32: one MUFU.EX2.
 SGL_DEVICE float ex2_approx_ftz(float x) {
-#ifndef USE_ROCM
+#if !defined(USE_ROCM) && !defined(__HPCC__)
   float y;
   asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
   return y;
+#elif defined(__HPCC__)
+  // htcc rejects the "=f" asm output constraint; use the software exp2.
+  return exp2f(x);
 #else
   return __builtin_amdgcn_exp2f(x);  // what hip-clang's own __expf is built on
 #endif
@@ -46,10 +49,13 @@ SGL_DEVICE float ex2_approx_ftz(float x) {
 
 /// \brief rcp.approx.ftz.f32: one MUFU.RCP, at most 1 ulp, results below 2^-126 flush to 0.
 SGL_DEVICE float rcp_approx_ftz(float x) {
-#ifndef USE_ROCM
+#if !defined(USE_ROCM) && !defined(__HPCC__)
   float y;
   asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
   return y;
+#elif defined(__HPCC__)
+  // htcc rejects the "=f" asm output constraint; use software division.
+  return 1.0f / x;
 #else
   return __frcp_rn(x);
 #endif
@@ -57,7 +63,7 @@ SGL_DEVICE float rcp_approx_ftz(float x) {
 
 /// \brief tanh.approx.f32: one MUFU.TANH.
 SGL_DEVICE float tanh_approx(float x) {
-#ifndef USE_ROCM
+#if !defined(USE_ROCM) && !defined(__HPCC__)
   float y;
   asm("tanh.approx.f32 %0, %1;" : "=f"(y) : "f"(x));
   return y;
@@ -68,7 +74,7 @@ SGL_DEVICE float tanh_approx(float x) {
 
 /// \brief sqrt.approx.ftz.f32: one MUFU.SQRT.
 SGL_DEVICE float sqrt_approx_ftz(float x) {
-#ifndef USE_ROCM
+#if !defined(USE_ROCM) && !defined(__HPCC__)
   float y;
   asm("sqrt.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
   return y;
@@ -82,7 +88,7 @@ SGL_DEVICE float sqrt_approx_ftz(float x) {
 namespace libdevice {
 
 SGL_DEVICE float exp(float x) {
-#if !defined(USE_ROCM) && !defined(USE_SAIL)
+#if !defined(USE_ROCM) && !defined(USE_SAIL) && !defined(__HPCC__)
   return __nv_expf(x);
 #else
   return expf(x);
@@ -90,7 +96,7 @@ SGL_DEVICE float exp(float x) {
 }
 
 SGL_DEVICE float log1p(float x) {
-#if !defined(USE_ROCM) && !defined(USE_SAIL)
+#if !defined(USE_ROCM) && !defined(USE_SAIL) && !defined(__HPCC__)
   return __nv_log1pf(x);
 #else
   return log1pf(x);
@@ -98,7 +104,7 @@ SGL_DEVICE float log1p(float x) {
 }
 
 SGL_DEVICE float tanh(float x) {
-#if !defined(USE_ROCM) && !defined(USE_SAIL)
+#if !defined(USE_ROCM) && !defined(USE_SAIL) && !defined(__HPCC__)
   return __nv_tanhf(x);
 #else
   return tanhf(x);
@@ -106,7 +112,7 @@ SGL_DEVICE float tanh(float x) {
 }
 
 SGL_DEVICE float erf(float x) {
-#if !defined(USE_ROCM) && !defined(USE_SAIL)
+#if !defined(USE_ROCM) && !defined(USE_SAIL) && !defined(__HPCC__)
   return __nv_erff(x);
 #else
   return erff(x);
