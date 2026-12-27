@@ -154,7 +154,7 @@ VLM 组：224×224 测试图 + 文本 prompt，OpenAI `/v1/chat/completions`，s
 | 模型 | 判定 | 证据等级 | 说明 |
 |---|---|---|---|
 | Qwen3.5-4B | ✅ **支持** | 完整基准 | tp=1 text 24 + vlm 16 单元格全通过；temp 0 确定性；tp=2 冒烟 3 单元格 |
-| Qwen3.8-27B | ✅ **支持（tp=2）** | 端到端通过 + 部分基准 | tp=1 物理 OOM（51.75 GiB 权重 > 单卡可用）；tp=2 生成通过（C=1 × 3 长度，decode ~10–14 tok/s）；完整 24 单元格矩阵运行中 |
+| Qwen3.8-27B | ✅ **支持（tp=2）** | 完整基准 | tp=1 物理 OOM（51.75 GiB 权重 > 单卡可用）；tp=2 **完整矩阵 24/24**（§5.1：单流 ~14.3 tok/s，峰值 ~321 tok/s @ C=128 256×256，饱和带 C≥64） |
 | Qwen4-35B-A3B | ✅ **支持（tp=2）** | 端到端通过 + 内核级矩阵 | 106 GB > 单卡 → tp=2 必需（物理约束）；两缺陷修复后 e2e 通过（2026-12-27，health ~55 s，`/generate` + `/v1/chat/completions` 连贯，17+25 → "42."）；隔离 fused_moe 矩阵 0/9 崩溃、数值 rel ≤ 0.6% |
 | Qwen3-30B-A3B-**AWQ** | ⚠️ **可支持（dequantize→bf16 路线，tp=2，待真机验证）** | 深入调研定界（2026-12-27） | **Marlin 快速路径 ❌**：GEMM 模板深度绑定 NVIDIA tensor core PTX（`mma.sync.m16n8k16.bf16` + `ldmatrix.m8n8` + 16×`"f"`/3×`"l"` 约束），htcore1000 不兼容，完整移植属独立工程。**AWQ 格式本身 ✅ 可支持**：hcoplib 原生 `awq_dequantize(qweight, scales, qzeros)` 在位（厂商编译），dequantize→bf16 后走已验证的 bf16 linear/fused_moe（tp=2，61 GB）；路线与验证计划见下方「AWQ 支持路线」。 |
 
@@ -168,9 +168,9 @@ NVIDIA tensor core PTX（`mma.sync`/`ldmatrix`/`"f"`/`"l"`），AWQ 格式本身
 |---|---|---|---|
 | Qwen3.5-4B | 多模态 (qwen3_5) | ✅ | **完整基准**（text 24 + vlm 16 单元格） |
 | Qwen3-30B-A3B-AWQ | 纯文本 (qwen3_moe, AWQ) | ❌ | **Marlin 快速路径阻塞**（NVIDIA TC PTX 墙，见下）；**dequantize→bf16 支持路线已定界**（tp=2，61 GB bf16；hcoplib `awq_dequantize` 在位），待真机验证。自动转换 `awq_marlin` 会在 JIT 编译期失败（`marlin.cuh` `"l"` 约束，2 errors/htcore1000）——服务需走支持路线而非默认路径。 |
-| Qwen3.8-27B | 多模态 (qwen3_5, hybrid mamba) | ❌ | **tp=1 OOM**：27B 权重 51.75 GiB 加载后 `total_rest_memory=-5.28 GB`，hybrid mamba 状态缓存放不下。**tp=2 必需**（物理约束）；tp=2 生成已通过，完整矩阵运行中。 |
+| Qwen3.8-27B | 多模态 (qwen3_5, hybrid mamba) | ❌ | **tp=1 OOM**：27B 权重 51.75 GiB 加载后 `total_rest_memory=-5.28 GB`，hybrid mamba 状态缓存放不下。**tp=2 必需**（物理约束）；tp=2 **完整矩阵 24/24 完成**（§5.1，峰值 ~321 tok/s）。 |
 | Qwen4-35B-A3B | 多模态 (qwen4_moe) | ❌ | **tp=2 必需**（~70 GB 权重 > 单卡 64 GiB，物理约束）。1.0.1 曾阻塞于两处缺陷：PLE host table（已修，pin_memory 路由）与单 CTA `moe_align` JIT 内核在 64-lane warp 上的前缀和错误（已修，32-lane 分段约定；详见 AGENTS.md）。修复后内核级验证通过（align 对拍 CPU 参考全 PASS；隔离 fused_moe 矩阵 4/9 崩溃 → 0/9 且数值 rel ≤ 0.6%）；**服务端 e2e 通过（2026-12-27）**。 |
-| 所有 tp=2 | — | ✅ | 外部 VLLM 占用已于 2026-12-27 00:49 释放；Qwen4 e2e 通过，Qwen3.8-27B 完整矩阵运行中。 |
+| 所有 tp=2 | — | ✅ | 外部占用两轮均已释放（12-27 00:49 / ~13:04）；Qwen4 e2e 通过，Qwen3.8-27B 完整矩阵 24/24 完成；矩阵跑完即按 PID 释放 + 守护复核（GPU 已由后续会话接走，闭环验证）。 |
 
 **AWQ 支持路线（2026-12-27 深入调研定界）**：
 
@@ -202,13 +202,40 @@ MoE 硬编码 MARLIN runner（`assert is_auto()`）→ 无现成 triton MoE 选�
 - 验证计划（GPU 排队中）：① hcoplib `awq_dequantize` 正确性/ dtype 对拍（返回类型注解
   ByteTensor 可疑，需实证）；② R1 转换工具 + 抽样层对拍；③ tp=2 e2e `/generate` 冒烟。
 
+### 5.1 Qwen3.8-27B · tp=2 · text 完整矩阵（2026-12-27，24/24）
+
+数据：`mars/benchmarks/data/bench-101-qwen38-27b-tp2-text.json`（取代 12-26 的 3 格部分数据）。
+输出吞吐（tok/s，median 口径同 §2）：
+
+| C \ 长度 | 3072×1024 | 1024×1024 | 256×256 |
+|---|---|---|---|
+| 1 | 14.1 | 14.3 | 14.3 |
+| 2 | 26.7 | 27.5 | 27.3 |
+| 4 | 51.7 | 53.8 | 53.9 |
+| 8 | 98.5 | 106.9 | 106.9 |
+| 16 | 176.3 | 206.0 | 206.6 |
+| 32 | 223.0 | 266.6 | 268.0 |
+| 64 | 252.3 | 314.6 | **320.9** |
+| 128 | 253.9 | 315.1 | **321.6** |
+
+要点：
+1. **峰值 ~321 tok/s**（C=128 256×256）；饱和带 C≥64（~250–320），C=1→32 近线性（14→268，
+   19× 并发 ≈ 19× 吞吐）。
+2. **长输入饱和更低**：3072×1024 在 C≥64 停在 ~252–254，短输入 ~315–321——与 4B 同模式，
+   长输入 prefill 是 compute 瓶颈。
+3. **TTFT 排队效应极端化**：C=128 3072×1024 TTFT median 421 s（C=1 仅 1.1 s）；延迟敏感场景
+   C≤16（TTFT ≤ 10.5 s）。运营点：吞吐优先 C=64（314–321 tok/s，TTFT 22–90 s），
+   C=128 仅离线批处理。
+4. **单流 decode 基线 ~14.3 tok/s**（27B dense tp=2）——对照：Qwen3-30B-A3B（3B 激活）经
+   dequantize→bf16 路线预期显著更高（AWQ 支持路线的性能论据，待实测）。
+
 ---
 
 ## 6. 版本线状态
 
 | 版本 | Qwen3.5-4B text | Qwen3.5-4B vlm | 其他模型 | 备注 |
 |---|---|---|---|---|
-| **1.0.1** | ✅ 完整 | ✅ 完整 | Qwen4 e2e 通过（§5）；Qwen3.8-27B tp=2 完整矩阵运行中（3/24 已入库） | 本轮完成；移植 + bring-up + 三处 JIT 修复 + PLE/moe_align 两缺陷修复 |
+| **1.0.1** | ✅ 完整 | ✅ 完整 | Qwen4 e2e 通过（§5）；Qwen3.8-27B tp=2 完整矩阵 24/24 入库（§5.1）；AWQ 支持路线定界（§5） | 本轮完成；移植 + bring-up + 三处 JIT 修复 + PLE/moe_align 两缺陷修复 |
 | 1.0.0 | ⏳ 待跑 | ⏳ 待跑 | — | 跨版本对照（Qwen3.5-4B 可行） |
 | 0.5.23 | ⏳ 待跑 | ⏳ 待跑 | — | 跨版本对照 |
 
