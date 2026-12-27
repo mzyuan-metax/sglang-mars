@@ -71,7 +71,11 @@ _validate_mamba_replay_state_indices = (
 # on ROCm (the AMDGPU backend rejects the "f" register constraint), so HIP builds
 # use the portable form: a separate rounded multiply feeding an explicit fma.
 # Both are bit-exact against the verify kernel (H100 and MI325X).
-_REPLAY_USE_PTX = torch.version.hip is None
+# Mars HTHPCC: the htcc linker likewise rejects the "f" register constraint
+# (the inline-asm replay kernel fails to link), so hpcc builds take the same
+# portable form. ``use_ptx`` still overrides per call (tests check both forms).
+_is_hpcc = "mars" in torch.__version__
+_REPLAY_USE_PTX = torch.version.hip is None and not _is_hpcc
 
 
 class MambaAttnBackendBase(AttentionBackend):
