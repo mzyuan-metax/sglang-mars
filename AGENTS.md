@@ -148,7 +148,7 @@ Verified on Mars-series hardware (HPCC SDK 3.10.2.6, torch 2.13.0+mars3.10.2.6, 
 | model | config | stage | result |
 |---|---|---|---|
 | Qwen3.5-4B (hybrid GDN, bf16) | tp=1 | dependency install / `import sglang` / `http_server` / launch / model load / `/generate` / `/v1/chat/completions` | PASS — coherent, deterministic at temp 0 |
-| Qwen4-35B-A3B (MoE 256 experts + GDN + QSA, bf16, 106 GB) | tp=2 | Qwen4 config mapping / model load / `/generate` / `/v1/chat/completions` | 1.0.0 line: PASS — coherent, factually correct. 1.0.1 line: initially blocked by two defects — the PLE host table (fixed: pin_memory routing) and the single-CTA `moe_align` warp-scan defect (fixed: 32-lane segment convention, see above); kernel-level verification passed, server e2e re-verification queued on dual-GPU availability |
+| Qwen4-35B-A3B (MoE 256 experts + GDN + QSA, bf16, 106 GB) | tp=2 | Qwen4 config mapping / model load / `/generate` / `/v1/chat/completions` | 1.0.0 line: PASS — coherent, factually correct. 1.0.1 line: initially blocked by two defects — the PLE host table (fixed: pin_memory routing) and the single-CTA `moe_align` warp-scan defect (fixed: 32-lane segment convention, see above); kernel-level verification passed; **server e2e PASS (2026-12-27)** — health in ~55 s, `/generate` + `/v1/chat/completions` coherent (17+25 → "42.") |
 
 Qwen3.5-4B generation is verified working: `/generate` and the OpenAI chat endpoint return
 coherent completions. The forward exercises the triton-mars kernels (attention / GDN linear
@@ -173,8 +173,10 @@ warps, corrupting `expert_ids`/`sorted_token_ids` so fused_moe read out-of-bound
 weights (fixed with the 32-lane segment convention, see above). The defect was isolated to
 `moe_align` with a standalone harness (align outputs vs a CPU reference) before the fix;
 after it, the isolated fused_moe matrix (9 shapes incl. the tp=2 shard shape E=256/N=256)
-runs fault-free and matches an fp32 reference within bf16 tolerance. Server e2e re-verification
-is queued on dual-GPU availability (an external service held GPU 1 during the fix session).
+runs fault-free and matches an fp32 reference within bf16 tolerance. **Server e2e passed on
+2026-12-27** (GPUs freed overnight by the queued automation): health in ~55 s (warm JIT cache),
+`/generate` coherent ("The capital of France is" → coherent continuation; "Q: What is 17 + 25?\nA:"
+→ " 42."), `/v1/chat/completions` coherent; teardown by PID, GPU released clean.
 
 Required runtime settings (environment/integration issues, not kernel defects):
 
@@ -211,7 +213,7 @@ use bracket-trick patterns (`launch_[s]erver`) or kill by explicit PID.
 | 2026-12-25 | Pre-push full-tree audit (audit.sh) | known-false-positive released | 1 hit, upstream pre-existing content: a libx264 video-codec constant in an upstream multimodal test file (natural word, not a GPU model); upstream test file not rewritten (fidelity principle). New mars/ files and READMEs: zero hits |
 | 2026-12-25 | Four-state lists added | in place | `mars/reports/service-api-coverage.md` (3/3=100% gate-probed surface; /get_model_info, /v1/completions, multimodal ⏳) + `mars/reports/api-coverage.md` (hcoplib namespace 5/5=100% + triton 16/16 corroboration); README bilingual ten sections |
 | 2026-12-26 | v1.0.1 branch audit (audit.sh) | known-false-positive released | 3 hits, all upstream pre-existing: (1) README.upstream.md vendor name in the upstream integration list (fidelity principle, not rewritten); (2) a Grafana admin-password placeholder in monitoring docs (documentation example, not a credential); (3) the same libx264 video-codec constant in a test file (as 12-25). CI files removed (.github/, .pre-commit-config.yaml). Audit-log wording paraphrased to avoid quoting the flagged strings (self-reference cleanup). |
-| 2026-12-26 | Qwen4-35B-A3B tp=2 first-forward `cudaErrorIllegalAddress` root cause | **FIXED (kernel level)** | Single-CTA `moe_align` JIT kernel: hardware `warpSize` (64) lane/warp math vs width-32 shuffle segmentation → wrong prefix sums → corrupt `expert_ids`/`sorted_token_ids` → OOB expert-weight reads in fused_moe. Fix: 32-lane segment convention (same file's multi-block kernel convention). Verified: align vs CPU reference PASS for E ∈ {64,…,512} (was FAIL for all); isolated fused_moe matrix 4/9 faulting → 0/9, numerics rel ≤ 0.6% vs fp32 reference. Server e2e queued (external service held GPU 1). |
+| 2026-12-26 | Qwen4-35B-A3B tp=2 first-forward `cudaErrorIllegalAddress` root cause | **FIXED (kernel level)** | Single-CTA `moe_align` JIT kernel: hardware `warpSize` (64) lane/warp math vs width-32 shuffle segmentation → wrong prefix sums → corrupt `expert_ids`/`sorted_token_ids` → OOB expert-weight reads in fused_moe. Fix: 32-lane segment convention (same file's multi-block kernel convention). Verified: align vs CPU reference PASS for E ∈ {64,…,512} (was FAIL for all); isolated fused_moe matrix 4/9 faulting → 0/9, numerics rel ≤ 0.6% vs fp32 reference. Server e2e **PASS 2026-12-27** (health ~55 s; /generate + /v1/chat/completions coherent; 17+25 → "42."). |
 
 ## License
 

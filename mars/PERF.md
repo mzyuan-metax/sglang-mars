@@ -147,15 +147,27 @@ VLM 组：224×224 测试图 + 文本 prompt，OpenAI `/v1/chat/completions`，s
 
 ---
 
-## 5. 模型覆盖与阻塞（本轮）
+## 5. 模型支持判定与覆盖（本轮）
+
+**支持判定矩阵**（1.0.1 线，判定依据 = 真机实测证据；"支持"= 模型加载 + 服务 + 生成端到端通过）：
+
+| 模型 | 判定 | 证据等级 | 说明 |
+|---|---|---|---|
+| Qwen3.5-4B | ✅ **支持** | 完整基准 | tp=1 text 24 + vlm 16 单元格全通过；temp 0 确定性；tp=2 冒烟 3 单元格 |
+| Qwen3.8-27B | ✅ **支持（tp=2）** | 端到端通过 + 部分基准 | tp=1 物理 OOM（51.75 GiB 权重 > 单卡可用）；tp=2 生成通过（C=1 × 3 长度，decode ~10–14 tok/s）；完整 24 单元格矩阵运行中 |
+| Qwen4-35B-A3B | ✅ **支持（tp=2）** | 端到端通过 + 内核级矩阵 | 106 GB > 单卡 → tp=2 必需（物理约束）；两缺陷修复后 e2e 通过（2026-12-27，health ~55 s，`/generate` + `/v1/chat/completions` 连贯，17+25 → "42."）；隔离 fused_moe 矩阵 0/9 崩溃、数值 rel ≤ 0.6% |
+| Qwen3-30B-A3B-**AWQ** | ❌ **不支持（AWQ 量化路径）** | 缺口定界 | 阻塞在 AWQ Marlin 内核（htcc 不支持 64 位 `"l"` asm 约束），**非模型架构问题**：同架构 bf16 MoE 路径已经 Qwen4 验证支持；若有 bf16 版权重预期可服务（真机无此 ckpt，未实测）。完整支持需 Marlin 内核移植（独立工程）。 |
+
+判定纪律：「不支持」仅授予**有明确缺口定界**的路径（如 AWQ Marlin）；物理约束（显存）标注为
+tp 需求而非不支持；未实测的组合（如 bf16 Qwen3-30B-A3B）不判定，待 ckpt 到位后实测。
 
 | 模型 | 类型 | tp=1 | 状态 / 阻塞原因 |
 |---|---|---|---|
 | Qwen3.5-4B | 多模态 (qwen3_5) | ✅ | **完整基准**（text 24 + vlm 16 单元格） |
 | Qwen3-30B-A3B-AWQ | 纯文本 (qwen3_moe, AWQ) | ❌ | **AWQ Marlin 阻塞**：JIT Marlin 内核（repack + GEMM + template）依赖 64 位 `"l"` asm 约束，htcc 不支持（仅 32 位整数寄存器约束）。完整支持需 Marlin 内核移植（超出本轮范围）。 |
-| Qwen3.8-27B | 多模态 (qwen3_5, hybrid mamba) | ❌ | **tp=1 OOM**：27B 权重 51.75 GiB 加载后 `total_rest_memory=-5.28 GB`，hybrid mamba 状态缓存放不下。**tp=2 必需**（GPU1 被占）。 |
-| Qwen4-35B-A3B | 多模态 (qwen4_moe) | ❌ | **tp=2 必需**（~70 GB 权重 > 单卡 64 GiB）。1.0.1 曾阻塞于两处缺陷：PLE host table（已修，pin_memory 路由）与单 CTA `moe_align` JIT 内核在 64-lane warp 上的前缀和错误（已修，32-lane 分段约定；详见 AGENTS.md）。修复后内核级验证通过（align 对拍 CPU 参考全 PASS；隔离 fused_moe 矩阵 4/9 崩溃 → 0/9 且数值 rel ≤ 0.6%）；服务端 e2e 复验排队中（GPU1 被外部 VLLM 占用）。 |
-| 所有 tp=2 | — | ⏸ | GPU1 全程被外部 VLLM 占用（`ht-smi` Process 段 PID 稳定）；按"遇占用则等待"纪律排队。 |
+| Qwen3.8-27B | 多模态 (qwen3_5, hybrid mamba) | ❌ | **tp=1 OOM**：27B 权重 51.75 GiB 加载后 `total_rest_memory=-5.28 GB`，hybrid mamba 状态缓存放不下。**tp=2 必需**（物理约束）；tp=2 生成已通过，完整矩阵运行中。 |
+| Qwen4-35B-A3B | 多模态 (qwen4_moe) | ❌ | **tp=2 必需**（~70 GB 权重 > 单卡 64 GiB，物理约束）。1.0.1 曾阻塞于两处缺陷：PLE host table（已修，pin_memory 路由）与单 CTA `moe_align` JIT 内核在 64-lane warp 上的前缀和错误（已修，32-lane 分段约定；详见 AGENTS.md）。修复后内核级验证通过（align 对拍 CPU 参考全 PASS；隔离 fused_moe 矩阵 4/9 崩溃 → 0/9 且数值 rel ≤ 0.6%）；**服务端 e2e 通过（2026-12-27）**。 |
+| 所有 tp=2 | — | ✅ | 外部 VLLM 占用已于 2026-12-27 00:49 释放；Qwen4 e2e 通过，Qwen3.8-27B 完整矩阵运行中。 |
 
 **AWQ Marlin 缺口定性**：`sgl_kernel_jit_awq_marlin_repack` / Marlin GEMM 使用 `cp.async` +
 64 位指针 `"l"` 约束及打包权重 64 位加载/MMA。htcc 内联汇编仅支持 32 位整数寄存器约束
@@ -169,7 +181,7 @@ VLM 组：224×224 测试图 + 文本 prompt，OpenAI `/v1/chat/completions`，s
 
 | 版本 | Qwen3.5-4B text | Qwen3.5-4B vlm | 其他模型 | 备注 |
 |---|---|---|---|---|
-| **1.0.1** | ✅ 完整 | ✅ 完整 | Qwen4 根因已修（§5，服务端 e2e 复验排队）；Qwen3.8-27B tp=2 矩阵 3/24 单元格（余排队） | 本轮完成；移植 + bring-up + 三处 JIT 修复 + PLE/moe_align 两缺陷修复 |
+| **1.0.1** | ✅ 完整 | ✅ 完整 | Qwen4 e2e 通过（§5）；Qwen3.8-27B tp=2 完整矩阵运行中（3/24 已入库） | 本轮完成；移植 + bring-up + 三处 JIT 修复 + PLE/moe_align 两缺陷修复 |
 | 1.0.0 | ⏳ 待跑 | ⏳ 待跑 | — | 跨版本对照（Qwen3.5-4B 可行） |
 | 0.5.23 | ⏳ 待跑 | ⏳ 待跑 | — | 跨版本对照 |
 
