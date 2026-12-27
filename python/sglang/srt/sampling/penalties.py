@@ -38,8 +38,12 @@ if TYPE_CHECKING:
     from sglang.srt.sampling.verify_rows import VerifyRows
 
 _is_cuda = is_cuda()
-# The verify kernel stages rows with cp.async, which needs sm_80.
-_has_verify_kernel = _is_cuda and get_device_sm() >= 80
+# The verify kernel stages rows with cp.async, which needs sm_80. Its cp.async
+# / mbarrier staging helpers use 64-bit asm register constraints that the htcc
+# toolchain rejects, so hpcc builds take the torch path below (the same
+# fallback sub-sm80 CUDA builds use).
+_is_hpcc = "mars" in torch.__version__
+_has_verify_kernel = _is_cuda and get_device_sm() >= 80 and not _is_hpcc
 _is_npu = is_npu()
 
 _FREQUENCY = 1
