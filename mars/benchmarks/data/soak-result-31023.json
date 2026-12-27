@@ -1,0 +1,40 @@
+{
+  "minutes": 45,
+  "rounds": 127,
+  "reqs": 15247,
+  "tokens": 3903232,
+  "errors": 0,
+  "determinism_ok": false,
+  "profiles": {
+    "p1-c1-3072x256": {
+      "batches": 127,
+      "median_tok_s": 78.16305907428385,
+      "errors": 0,
+      "distinct_output_hashes": 1
+    },
+    "p2-c16-1024x256": {
+      "batches": 126,
+      "median_tok_s": 1238.3753051549736,
+      "errors": 0,
+      "distinct_output_hashes": 1
+    },
+    "p3-c64-256x128": {
+      "batches": 126,
+      "median_tok_s": 2765.7685648871297,
+      "errors": 0,
+      "distinct_output_hashes": 3
+    },
+    "p4-c32-512x512": {
+      "batches": 126,
+      "median_tok_s": 1920.248336627582,
+      "errors": 0,
+      "distinct_output_hashes": 1
+    },
+    "p5-c8-2048x256": {
+      "batches": 126,
+      "median_tok_s": 644.4108809164399,
+      "errors": 0,
+      "distinct_output_hashes": 1
+    }
+  }
+}

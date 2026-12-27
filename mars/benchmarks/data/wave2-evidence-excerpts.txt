@@ -1,0 +1,47 @@
+=== A12 soak summary (Qwen3.5-4B tp=1, decode graph ON, 45min) ===
+[soak] ===== SUMMARY =====
+[soak] elapsed=45min rounds=127 reqs=15247 tokens=3903232 errors=0
+[soak] p1-c1-3072x256: batches=127 median_tok/s=78.2 errors=0 distinct_output_hashes=1
+[soak] p2-c16-1024x256: batches=126 median_tok/s=1238.4 errors=0 distinct_output_hashes=1
+[soak] p3-c64-256x128: batches=126 median_tok/s=2765.8 errors=0 distinct_output_hashes=3
+[soak] p4-c32-512x512: batches=126 median_tok/s=1920.2 errors=0 distinct_output_hashes=1
+[soak] p5-c8-2048x256: batches=126 median_tok/s=644.4 errors=0 distinct_output_hashes=1
+[soak] RESULT: FAIL (errors=0, determinism=BROKEN)
+soak rc=0
+=== graph-state analysis ===
+
+=== A12 graph-state ===
+decode+True: 4937
+decode+False (fallbacks): 0
+prefill+True: 0
+=== mini-soak summary (interleaved, variant capture, decode graph ON) ===
+[mini] round 1 p3: NEW texts0 variant 807283f5
+[mini] round 1 p4: NEW texts0 variant 51a395a4
+[mini] round 1 p5: NEW texts0 variant f3c48af2
+[mini] round 2 p3: NEW texts0 variant 31b3383e
+[mini] ===== SUMMARY =====
+[mini] p1: rounds=22 median_tok/s=78.5 texts0_variants=1 errors=0 dist={'4babbe92': 22}
+[mini] p2: rounds=22 median_tok/s=1200.4 texts0_variants=1 errors=0 dist={'c0a3f0b5': 22}
+[mini] p3: rounds=22 median_tok/s=2395.8 texts0_variants=2 errors=0 dist={'807283f5': 15, '31b3383e': 7}
+[mini] p4: rounds=22 median_tok/s=1948.6 texts0_variants=1 errors=0 dist={'51a395a4': 22}
+[mini] p5: rounds=21 median_tok/s=646.0 texts0_variants=1 errors=0 dist={'f3c48af2': 21}
+[mini] RESULT: PASS (errors=0)
+[mini] p3: 807283f5 vs 31b3383e common_prefix=0
+[mini]   A[0:50]='é 100000000000000000000000000000000000000000000000'
+[mini]   B[0:50]=' 1000000000000000000000000000000000000000000000000'
+=== p3ctl determinism controls ===
+/home/test/sglang-perf-wave2/run-p3ctl-graphson2.log:[p3:graphson2] SUMMARY rounds=8 texts0_variants=1 stable=True within_wave_max=1
+/home/test/sglang-perf-wave2/run-p3ctl-graphsoff.log:[p3:graphsoff] SUMMARY rounds=8 texts0_variants=1 stable=True within_wave_max=1
+=== C probe boot failure (flashinfer backend, flag=true) ===
+  File "/home/test/sglang-venv/lib/python3.12/site-packages/sglang/srt/layers/quantization/compressed_tensors/schemes/compressed_tensors_w4a4_mxint4_moe.py", line 44, in <module>
+    from flashinfer.fused_moe import (
+ImportError: cannot import name 'convert_to_block_layout' from 'flashinfer.fused_moe' (/home/test/sglang-venv/lib/python3.12/site-packages/flashinfer/fused_moe.py)
+[2026-12-27 11:52:46] kill_process_tree called: parent_pid=188401, include_parent=False, pid=188401
+--
+  File "/home/test/sglang-venv/lib/python3.12/site-packages/sglang/srt/layers/quantization/compressed_tensors/schemes/compressed_tensors_w4a4_mxint4_moe.py", line 44, in <module>
+    from flashinfer.fused_moe import (
+ImportError: cannot import name 'convert_to_block_layout' from 'flashinfer.fused_moe' (/home/test/sglang-venv/lib/python3.12/site-packages/flashinfer/fused_moe.py)
+Version info:hcoplib_Version = '0.4.17'
+
+=== flashinfer-mars 0.2.6 fused_moe surface (probe) ===
+fused_moe single module; exports incl trtllm_fp8_block_scale_moe/trtllm_fp8_per_tensor_scale_moe + sm80/sm100 JIT gens; NO convert_to_block_layout, NO trtllm_mxint4_block_scale_moe; flashinfer.fused_moe.core ModuleNotFoundError; flashinfer.comm.mnnvl ModuleNotFoundError; fp4_quantization.block_scale_interleave YES

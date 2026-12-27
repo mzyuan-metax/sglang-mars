@@ -1,0 +1,56 @@
+{
+  "tag": "graphson2",
+  "rounds": [
+    {
+      "round": 0,
+      "wall_s": 2.94,
+      "within_wave_distinct": 1,
+      "texts0_hash": "31b3383e"
+    },
+    {
+      "round": 1,
+      "wall_s": 2.92,
+      "within_wave_distinct": 1,
+      "texts0_hash": "31b3383e"
+    },
+    {
+      "round": 2,
+      "wall_s": 2.91,
+      "within_wave_distinct": 1,
+      "texts0_hash": "31b3383e"
+    },
+    {
+      "round": 3,
+      "wall_s": 2.91,
+      "within_wave_distinct": 1,
+      "texts0_hash": "31b3383e"
+    },
+    {
+      "round": 4,
+      "wall_s": 2.92,
+      "within_wave_distinct": 1,
+      "texts0_hash": "31b3383e"
+    },
+    {
+      "round": 5,
+      "wall_s": 2.91,
+      "within_wave_distinct": 1,
+      "texts0_hash": "31b3383e"
+    },
+    {
+      "round": 6,
+      "wall_s": 2.91,
+      "within_wave_distinct": 1,
+      "texts0_hash": "31b3383e"
+    },
+    {
+      "round": 7,
+      "wall_s": 2.91,
+      "within_wave_distinct": 1,
+      "texts0_hash": "31b3383e"
+    }
+  ],
+  "texts0_variants": 1,
+  "stable": true,
+  "within_wave_max": 1
+}
