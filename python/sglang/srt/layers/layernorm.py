@@ -107,6 +107,21 @@ if _is_cuda or _is_xpu or _is_musa:
         gemma_rmsnorm,
         rmsnorm,
     )
+# Mars HTHPCC: hcoplib exposes a fused residual-add + RMSNorm op but no
+# Gemma-style variant. GemmaRMSNorm precomputes gemma_weight = weight + 1
+# (refresh_gemma_weight; the same buffer the ROCm/vllm fused path consumes),
+# so the standard fused op over that weight is mathematically the gemma
+# fused-add norm — and it collapses the torch op chain (float upcast +
+# pow/mean/rsqrt/mul + downcast, ~7 kernels per call) into one fused kernel.
+# Gated to bf16 2-D contiguous residual-add calls; anything else (and any
+# op-build failure) falls back to the torch chain.
+_is_hpcc = "mars" in torch.__version__
+_hpcc_fused_add_rmsnorm = None
+if _is_hpcc:
+    try:
+        _hpcc_fused_add_rmsnorm = torch.ops.sgl_kernel.fused_add_rmsnorm.default
+    except AttributeError:
+        _hpcc_fused_add_rmsnorm = None
 _has_aiter_layer_norm = False
 _has_vllm_rms_norm = False
 _has_rocm_triton_gemma_rms_norm = False
@@ -1323,6 +1338,24 @@ class GemmaRMSNorm(BaseFusedOp):
         if residual is not None:
             if post_residual_addition is not None:
                 residual = residual + post_residual_addition
+            if (
+                _hpcc_fused_add_rmsnorm is not None
+                and x.dtype == torch.bfloat16
+                and x.is_contiguous()
+                and residual.is_contiguous()
+            ):
+                # Mars HTHPCC fast path: residual += x; x = RMSNorm(residual)
+                # * (1 + weight), one fused kernel.
+                try:
+                    _hpcc_fused_add_rmsnorm(
+                        x, residual, self.gemma_weight, self.variance_epsilon, False
+                    )
+                    return x, residual
+                except Exception:
+                    # Op-build shape/dtype rejection happens at the op boundary
+                    # (before any kernel launch); fall through to the torch
+                    # chain for this call.
+                    pass
             gemma_fused_add_rmsnorm(
                 x, residual, self.weight.data, self.variance_epsilon
             )

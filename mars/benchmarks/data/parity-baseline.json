@@ -1,0 +1,12 @@
+{
+  "probe1": {
+    "text": "\u7684\u7684\u7684\u7684\u7684\u7684\u7684\u7684\u7684\u7684\u7684\u7684\u7684\u7684\u7684\u7684\u7684\u7684\u7684\u7684\u7684\u7684\u7684\u7684\u7684\u7684\u7684\u7684\u7684\u7684\u7684\u7684\u7684\u7684\u7684\u7684\u7684\u7684\u7684\u7684\u7684\u7684\u7684\u7684\u7684\u7684\u7684\u7684\u7684\u7684\u7684\u7684\u7684\u7684\u7684\u7684\u7684\u7684\u7684\u7684\u7684\u7684\u7684\u7684",
+    "completion_tokens": 64,
+    "id_hash": "d6836860b7350fde"
+  },
+  "probe2": {
+    "content": "Thinking Process:\n\n1.  **Analyze the Request:** The user is asking a simple factual question: \"The capital of France is\".\n\n2.",
+    "hash": "206110c31e4ed0ad"
+  },
+  "input_ids_hash": "27628d3862078469"
+}

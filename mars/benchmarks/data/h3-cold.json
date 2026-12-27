@@ -1,0 +1,10 @@
+{
+  "label": "cold",
+  "ready_s": 75.3,
+  "generate": {
+    "lat_s": 5.658,
+    "tokens": 16
+  },
+  "triton_cache": "/home/test/sglang-perf-wave1/cold-triton",
+  "jit_cache": "/home/test/sglang-perf-wave1/cold-jit"
+}

@@ -1,0 +1,245 @@
+{
+  "part": "A",
+  "results": [
+    {
+      "L": 3072,
+      "cfg": [
+        64,
+        32,
+        4
+      ],
+      "status": "ok",
+      "ms": 22.185,
+      "tflops_causal": 3.48,
+      "max_rel_vs_ref": 0.0
+    },
+    {
+      "L": 3072,
+      "cfg": [
+        64,
+        16,
+        4
+      ],
+      "status": "ok",
+      "ms": 7.565,
+      "tflops_causal": 10.22,
+      "max_rel_vs_ref": 0.0022421525791287422
+    },
+    {
+      "L": 3072,
+      "cfg": [
+        64,
+        8,
+        4
+      ],
+      "status": "fail",
+      "err": "CompilationError: at 352:26:\n                p_dot = (p * FP8_MAX).to(v.dtype)\n                acc = acc * re_scale[:, None] + tl.dot(p_do"
+    },
+    {
+      "L": 3072,
+      "cfg": [
+        64,
+        16,
+        8
+      ],
+      "status": "ok",
+      "ms": 10.591,
+      "tflops_causal": 7.3,
+      "max_rel_vs_ref": 0.0022421525791287422
+    },
+    {
+      "L": 3072,
+      "cfg": [
+        32,
+        16,
+        4
+      ],
+      "status": "ok",
+      "ms": 15.006,
+      "tflops_causal": 5.15,
+      "max_rel_vs_ref": 0.0022421525791287422
+    },
+    {
+      "L": 3072,
+      "cfg": [
+        128,
+        16,
+        4
+      ],
+      "status": "fail",
+      "err": "OutOfResources: out of resource: shared memory, Required: 77824, Hardware limit: 65536. Reducing block sizes or `num_stages` may help."
+    },
+    {
+      "L": 3072,
+      "cfg": [
+        64,
+        32,
+        2
+      ],
+      "status": "ok",
+      "ms": 31.012,
+      "tflops_causal": 2.49,
+      "max_rel_vs_ref": 0.0
+    },
+    {
+      "L": 1024,
+      "cfg": [
+        64,
+        32,
+        4
+      ],
+      "status": "ok",
+      "ms": 3.001,
+      "tflops_causal": 2.86,
+      "max_rel_vs_ref": 0.0
+    },
+    {
+      "L": 1024,
+      "cfg": [
+        64,
+        16,
+        4
+      ],
+      "status": "ok",
+      "ms": 1.059,
+      "tflops_causal": 8.11,
+      "max_rel_vs_ref": 0.00206611561588943
+    },
+    {
+      "L": 1024,
+      "cfg": [
+        64,
+        8,
+        4
+      ],
+      "status": "fail",
+      "err": "CompilationError: at 352:26:\n                p_dot = (p * FP8_MAX).to(v.dtype)\n                acc = acc * re_scale[:, None] + tl.dot(p_do"
+    },
+    {
+      "L": 1024,
+      "cfg": [
+        64,
+        16,
+        8
+      ],
+      "status": "ok",
+      "ms": 1.385,
+      "tflops_causal": 6.2,
+      "max_rel_vs_ref": 0.00206611561588943
+    },
+    {
+      "L": 1024,
+      "cfg": [
+        32,
+        16,
+        4
+      ],
+      "status": "ok",
+      "ms": 1.87,
+      "tflops_causal": 4.59,
+      "max_rel_vs_ref": 0.00206611561588943
+    },
+    {
+      "L": 1024,
+      "cfg": [
+        128,
+        16,
+        4
+      ],
+      "status": "fail",
+      "err": "OutOfResources: out of resource: shared memory, Required: 77824, Hardware limit: 65536. Reducing block sizes or `num_stages` may help."
+    },
+    {
+      "L": 1024,
+      "cfg": [
+        64,
+        32,
+        2
+      ],
+      "status": "ok",
+      "ms": 4.231,
+      "tflops_causal": 2.03,
+      "max_rel_vs_ref": 0.0
+    },
+    {
+      "L": 256,
+      "cfg": [
+        64,
+        32,
+        4
+      ],
+      "status": "ok",
+      "ms": 0.427,
+      "tflops_causal": 1.26,
+      "max_rel_vs_ref": 0.0
+    },
+    {
+      "L": 256,
+      "cfg": [
+        64,
+        16,
+        4
+      ],
+      "status": "ok",
+      "ms": 0.155,
+      "tflops_causal": 3.46,
+      "max_rel_vs_ref": 0.0020242915488779545
+    },
+    {
+      "L": 256,
+      "cfg": [
+        64,
+        8,
+        4
+      ],
+      "status": "fail",
+      "err": "CompilationError: at 352:26:\n                p_dot = (p * FP8_MAX).to(v.dtype)\n                acc = acc * re_scale[:, None] + tl.dot(p_do"
+    },
+    {
+      "L": 256,
+      "cfg": [
+        64,
+        16,
+        8
+      ],
+      "status": "ok",
+      "ms": 0.176,
+      "tflops_causal": 3.05,
+      "max_rel_vs_ref": 0.0020242915488779545
+    },
+    {
+      "L": 256,
+      "cfg": [
+        32,
+        16,
+        4
+      ],
+      "status": "ok",
+      "ms": 0.192,
+      "tflops_causal": 2.8,
+      "max_rel_vs_ref": 0.0020242915488779545
+    },
+    {
+      "L": 256,
+      "cfg": [
+        128,
+        16,
+        4
+      ],
+      "status": "fail",
+      "err": "OutOfResources: out of resource: shared memory, Required: 77824, Hardware limit: 65536. Reducing block sizes or `num_stages` may help."
+    },
+    {
+      "L": 256,
+      "cfg": [
+        64,
+        32,
+        2
+      ],
+      "status": "ok",
+      "ms": 0.549,
+      "tflops_causal": 0.98,
+      "max_rel_vs_ref": 0.0
+    }
+  ]
+}

@@ -1,0 +1,10 @@
+{
+  "label": "warm",
+  "ready_s": 34.4,
+  "generate": {
+    "lat_s": 0.317,
+    "tokens": 16
+  },
+  "triton_cache": "~/.triton/cache (default)",
+  "jit_cache": "~/.cache/sglang/jit (default)"
+}

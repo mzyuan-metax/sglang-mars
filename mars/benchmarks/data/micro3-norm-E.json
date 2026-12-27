@@ -1,0 +1,34 @@
+{
+  "part": "E",
+  "results": {
+    "has_flashinfer_in_sgl_kernel": true,
+    "flashinfer_import": "ok",
+    "1": {
+      "tokens": 1,
+      "wrapper_ms": 0.0087,
+      "wrapper_parity": 0.00390625,
+      "hcoplib_ms": 0.006,
+      "hcoplib_parity": 0.00390625,
+      "flashinfer_ms": 0.0085,
+      "flashinfer_parity": 0.00390625
+    },
+    "32": {
+      "tokens": 32,
+      "wrapper_ms": 0.0087,
+      "wrapper_parity": 0.005780346691608429,
+      "hcoplib_ms": 0.0057,
+      "hcoplib_parity": 0.005780346691608429,
+      "flashinfer_ms": 0.0088,
+      "flashinfer_parity": 0.005780346691608429
+    },
+    "3072": {
+      "tokens": 3072,
+      "wrapper_ms": 0.0621,
+      "wrapper_parity": 0.005347593687474728,
+      "hcoplib_ms": 0.064,
+      "hcoplib_parity": 0.005347593687474728,
+      "flashinfer_ms": 0.0625,
+      "flashinfer_parity": 0.005347593687474728
+    }
+  }
+}

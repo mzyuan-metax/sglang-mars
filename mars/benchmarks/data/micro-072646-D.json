@@ -1,0 +1,29 @@
+{
+  "part": "D",
+  "results": [
+    {
+      "tokens": 1,
+      "torch_chain_ms": 0.0796,
+      "hcoplib_fused_ms": 0.0055,
+      "parity_rel": 0.004000000189989805
+    },
+    {
+      "tokens": 32,
+      "torch_chain_ms": 0.0729,
+      "hcoplib_fused_ms": 0.0056,
+      "parity_rel": 0.0066225165501236916
+    },
+    {
+      "tokens": 128,
+      "torch_chain_ms": 0.0722,
+      "hcoplib_fused_ms": 0.0074,
+      "parity_rel": 0.005494505632668734
+    },
+    {
+      "tokens": 3072,
+      "torch_chain_ms": 0.2716,
+      "hcoplib_fused_ms": 0.0637,
+      "parity_rel": 0.005464480724185705
+    }
+  ]
+}
