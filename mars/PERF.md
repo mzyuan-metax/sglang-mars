@@ -235,7 +235,7 @@ MoE 硬编码 MARLIN runner（`assert is_auto()`）→ 无现成 triton MoE 选�
 
 | 版本 | Qwen3.5-4B text | Qwen3.5-4B vlm | 其他模型 | 备注 |
 |---|---|---|---|---|
-| **1.0.1** | ✅ 完整 | ✅ 完整 | Qwen4 e2e 通过（§5）；Qwen3.8-27B tp=2 完整矩阵 24/24 入库（§5.1）；AWQ 支持路线定界（§5）；**波次 1 性能优化完成（§8：24/24 格 +18–56%，单请求 decode 38→57 tok/s，decode cuda graph 实验 38→86 tok/s）** | 本轮完成；移植 + bring-up + 三处 JIT 修复 + PLE/moe_align 两缺陷修复 + 波次 1 优化（§8） |
+| **1.0.1** | ✅ 完整 | ✅ 完整 | Qwen4 e2e 通过（§5）；Qwen3.8-27B tp=2 完整矩阵 24/24 入库（§5.1）；AWQ 支持路线定界（§5）；**波次 1 性能优化完成（§8：24/24 格 +18–56%，单请求 decode 38→57 tok/s，decode cuda graph 实验 38→86 tok/s）**；**波次 2 完成（§9：decode cuda graph 切默认为开——soak/VLM/tp=2 三面验证；27B tp=2 重测 24/24 格 +51..204%、新峰值 591.9 tok/s；flashinfer 解锁符号级定界）** | 本轮完成；移植 + bring-up + 三处 JIT 修复 + PLE/moe_align 两缺陷修复 + 波次 1 优化（§8）+ 波次 2 graph 默认切换与 27B 重测（§9） |
 | 1.0.0 | ⏳ 待跑 | ⏳ 待跑 | — | 跨版本对照（Qwen3.5-4B 可行） |
 | 0.5.23 | ⏳ 待跑 | ⏳ 待跑 | — | 跨版本对照 |
 
@@ -532,6 +532,196 @@ python mars/benchmarks/bench_matrix.py \
 
 纪律伴跑（工作区工具，不入仓）：gpu-run 令牌排队、nmi-breaker（重负载伴跑，
 NMI 再现即停手）、bench-guard（按 PID 释放，范围限定本模型进程）。
+
+---
+
+## 9. 性能优化波次 2（2026-12-27）
+
+> 前置：波次 1 已合并（PR #4，merge 1c739fc7f9，树与 wave-1 tip 同源核对通过；
+> 真机 venv/源树 md5 在案）。本波次三件事：**A** cuda-graph 默认切换验证
+> （最高优先）；**B** Qwen3.8-27B tp=2 重测（H1+H2 更大模型/tp=2 收益确认）；
+> **C** flashinfer/flash-attn attention 后端解锁评估（定界性）。
+> 真机纪律同波次 1：开工前 NMI 基线（本 boot journalctl -k 零硬件错误）+
+> nmi-breaker 伴跑 + gpu-run 令牌 + bench-guard 按 PID 释放 + 一卡一任务串行 +
+> 测毕复核（终态 no process found）。全程零 NMI。
+
+### 9.A cuda-graph 默认切换验证
+
+配置口径：decode graph ON（backend=full）+ prefill graph OFF（与波次 1 E5/A12
+一致；prefill graph 的边界见 9.A.4）。
+
+**9.A.1 长时稳定性浸泡**（Qwen3.5-4B tp=1 GPU0，`soak_load.py` 五形态混合并发
+轮转，temp-0 固定输入 + 输出哈希确定性探针；45 min）：
+
+- **127 轮 / 15247 请求 / 3,903,232 tokens / 0 请求错误 / 0 崩溃 / 0 NMI**。
+- decode graph 使用率 **4937/4937**（decode 日志采样全 True，**0 fallback**）；
+  prefill 日志全 False（prefill graph 按口径关闭，非 fallback）。
+- 形态中位吞吐：C=1 3072×256 → 78.2；C=16 1024×256 → 1238.4；C=64 256×128 →
+  2765.8；C=32 512×512 → 1920.2；C=8 2048×256 → 644.4 tok/s。
+- 确定性探针：p1/p2/p4/p5 全轮次单哈希（稳定）；p3（C=64，128 输出高周转）
+  126 轮中 3 个哈希（2.4% 轮次偏离模态输出）→ 定界见 9.A.3。
+
+**9.A.2 VLM 面**（224×224 图 + 文本，/v1/chat/completions streaming，同口径
+并发 1/8/64/128 × out 1024/256；对比 §3 基线；8/8 格全过）：
+
+| C | out1024 基线→graph（Δ） | out256 基线→graph（Δ） |
+|---|---|---|
+| 1 | 37.78→86.03（+128%） | 38.01→86.53（+128%） |
+| 8 | 283.22→735.19（+160%） | 279.66→771.18（+176%） |
+| 64 | 2038.48→2893.88（+42%） | 2054.55→3011.13（+47%） |
+| 128 | 2099.55→2667.97（+27%） | 2096.53→2811.60（+34%） |
+
+新 VLM 峰值 **3011.13 tok/s**（C=64 out256）。数据：
+`mars/benchmarks/data/bench-101-qwen35-4b-tp1-vlm-graphs.json`。
+
+**9.A.3 tp=2 面 + 确定性定界**：
+
+- tp=2（Qwen3.8-27B，与 §9.B 同会话）：graph 路径可用——smoke C=1 256×256
+  **43.81 tok/s**（§5.1 基线 14.3，**3.06×**）、C=8 277.28（基线 106.9，2.59×）；
+  decode 日志 **141/141 True，0 fallback**；完整 24 格矩阵见 §9.B。
+- p3 确定性定界（指令/数据级）：受控探针（C=64 固定输入 ×8 轮，`p3probe.py`）
+  graph ON 与 graph OFF **均 8/8 轮稳定且逐位一致**（同一输出哈希）→ graph
+  replay 与 eager 数值等价。混合轮转 mini-soak（`mini_soak.py`，8 min ×22 轮/
+  形态）p1/p2/p4/p5 全稳定，p3 现 2 变体——变体分析：首 token 近 tie 翻转
+  （'é 1000…' vs ' 1000…'，公共结构同一吸引子），输入为随机 id 的退化 prompt，
+  非 garble/非状态损坏。结论：p3 偏离 = serving 栈在退化输入/动态批组合下的
+  数值敏感（graph OFF 同样存在——波次 1 div20 基线侧分歧即 graph OFF 下发生；
+  `enable_deterministic_inference` 默认关），**非 graph 缺陷**。
+
+**9.A.4 prefill graph 边界（指令级定界，新发现）**：prefill graph capture 走
+`BreakableCUDAGraph`（`srt/model_executor/runner_backend_utils/breakable_cuda_graph/
+breakable_cuda_graph.py` 的 `_check_cuda_bindings`），其实现 **hard-require
+`cuda-python` 包**（NVIDIA-only wheel，本栈未装）→ 启用 prefill graph 时
+scheduler 在 capture 期 ImportError → SIGQUIT（真机证据：10:21:44 boot 日志，
+`ImportError: Breakable CUDA graph on NVIDIA requires the 'cuda-python' package`）。
+decode graph（torch.cuda.graph capture 路径）不经此依赖，不受影响。
+**口径：prefill graph 在本栈保持关闭；decode graph 默认开。**
+
+**9.A 判定：三面全过 → 切默认为开**（提交 b3f2d698a1）：bench harness 默认
+仅关 prefill graph；逃生门 `SGLANG_BENCH_NO_GRAPHS=1`（恢复波次 1 双关口径，
+历史对拍用）/ `--disable-decode-cuda-graph`（服务旗标）；README/AGENTS 同步。
+波次 1 的 `SGLANG_BENCH_KEEP_GRAPHS` 旗标被替代（其 drop-both 行为会触发
+9.A.4 边界；该旗标在波次 1 未被实际执行过——E5 经直启服务验证）。
+
+### 9.B Qwen3.8-27B tp=2 重测（H1+H2+graph 确认）
+
+**前提核对**：27B config `head_dim=256`（hidden 5120 / 24 heads，显式 head_dim）→
+**H1 tile 重调适用**（16 层 full attention，D=256 档）；`model_type=qwen3_5` →
+GemmaRMSNorm → **H2 适用**（64 层 × 2 = 128 次/step，hidden 5120 较 4B 更大）。
+基线口径对齐：`--disable-custom-all-reduce`（12-27 §5.1 矩阵同口径）。
+配置：H1+H2 在位 + decode graph ON（按 9.A 判定）+ prefill graph OFF，tp=2 独占双卡。
+
+**24/24 格全过**（`run-a3b` 会话，矩阵墙钟 ~55 min vs 基线 113 min）：
+
+| C | 3072×1024 | 1024×1024 | 256×256 |
+|---|---|---|---|
+| 1 | 38.7 | 42.4 | 43.5 |
+| 2 | 53.2 | 57.5 | 59.2 |
+| 4 | 128.6 | 146.3 | 151.3 |
+| 8 | 220.2 | 267.3 | 277.6 |
+| 16 | 282.5 | 361.6 | 380.6 |
+| 32 | 363.6 | 493.5 | 524.3 |
+| 64 | 381.8 | 525.0 | 560.4 |
+| 128 | 396.4 | 552.6 | **591.9** |
+
+对 §5.1 基线增幅：
+
+| C | 3072×1024 | 1024×1024 | 256×256 |
+|---|---|---|---|
+| 1 | +174% | +197% | +204% |
+| 2 | +99% | +109% | +117% |
+| 4 | +149% | +172% | +181% |
+| 8 | +124% | +150% | +160% |
+| 16 | +60% | +76% | +84% |
+| 32 | +63% | +85% | +96% |
+| 64 | +51% | +67% | +75% |
+| 128 | +56% | +75% | +84% |
+
+要点：
+1. **单流 decode 14.1–14.3 → 38.7–43.5 tok/s（~3×）**；新峰值 **591.9 tok/s**
+   （C=128 256×256，+84% vs 基线 321.6）。
+2. **长输入饱和带 252–254 → 382–396（+51–56%）**——4B 同模式的「3072×1024 饱和
+   偏低」在 27B 上同样被显著抬升（H1 tile + graph 消 prefill/launch 开销）。
+3. TTFT/时延全格下降：C=128 3072×1024 TTFT 421 s→256 s、时延 514 s→313 s。
+4. graph 状态：decode 日志 **2249/2249 True，0 fallback**；0 请求错误；0 NMI。
+5. **归因口径（不硬凑）**：本格 = H1+H2+graph 三项合并 vs 旧基线（三项皆无）；
+   波次 1 的 4B 数据提供 H1+H2 单变量参照（单流 +49%）。27B 单流 +174–204%
+   远超 4B 的 H1+H2 参照 → graph 在 tp=2 上贡献突出（64 层 = 128 norm/step、
+   16 层 full-attn D=256 H1 适用、tp=2 每步 launch/通信开销被 graph 消除），
+   三项协同，不逐项拆分归因。
+
+数据：`mars/benchmarks/data/bench-101-qwen38-27b-tp2-text-wave2-graphs1.json`。
+
+### 9.C flashinfer / flash-attn attention 后端解锁评估（定界性）
+
+**结论：本轮不解锁**（A/B 无强信号；任务口径「除非强信号不做解锁实施」）。
+波次 1 的「0.2.6 早于 sglang 1.0 急切导入面」口径**成立**，本轮把定界从
+「API 面早于」精确化到**指令/符号级**（此前怀疑该口径过时——探针复查后撤回怀疑，
+口径维持且更精确）。
+
+**9.C.1 墙的精确定位（boot 实证，指令级）**：`SGLANG_IS_FLASHINFER_AVAILABLE=true`
+下 server 启动即死，首个杀手与 attention 后端**无关**：
+
+- `srt/layers/quantization/compressed_tensors/schemes/compressed_tensors_w4a4_mxint4_moe.py:44`
+  （`if is_flashinfer_available():` 门内**无 try/except**）：
+  `from flashinfer.fused_moe import convert_to_block_layout, trtllm_mxint4_block_scale_moe`
+  + `from flashinfer.fused_moe.core import _maybe_get_cached_w3_w1_permute_indices,
+  get_w2_permute_indices_with_cache`。flashinfer-mars 0.2.6 的 `fused_moe` 是**单模块**
+  （无 `core` 子包；导出 `trtllm_fp8_block_scale_moe`/`trtllm_fp8_per_tensor_scale_moe`
+  + sm80/sm100 JIT 生成器；**无** `convert_to_block_layout`、**无** MXINT4 block-scale
+  MoE API）→ ImportError 沿 quantization `__init__` 链上传 → 启动死（真机 traceback
+  在案：`data/wave2-evidence-excerpts.txt`）。
+- 第二杀手（同型，未到达即被首个掩盖）：`srt/layers/moe/token_dispatcher/
+  flashinfer_utils.py:6` `from flashinfer.comm.mnnvl import CommBackend`（门内无
+  try/except；0.2.6 无 `flashinfer.comm.mnnvl` 模块，ModuleNotFoundError 实证）。
+- 代际差：sglang 1.0.1 的量化面期待**新一代 flashinfer**（fused_moe 包化 +
+  TRT-LLM Gen MXINT4 API）；flashinfer-mars 0.2.6 为旧 API 代际构建。且 TRT-LLM
+  Gen MoE cubin 为 SM10x-only（muse_spark 探测门 capability≠10 即不可用）——
+  本栈（报 8.0）本就不跑该路径 → **解锁的潜在价值面仅限 attention 后端本身**。
+
+**9.C.2 attention 面就绪度（探针实证，非阻塞）**：
+
+- sglang attention 后端核心 API 全部在位：`BatchDecodeWithPagedKVCacheWrapper` /
+  `BatchPrefillWithPagedKVCacheWrapper` / `BatchPrefillWithRaggedKVCacheWrapper` /
+  `fast_decode_plan` / `cascade.merge_state` / `rope` / norm 基础族。
+- AOT fatbin（`data/aot/` 79 目录）：**bf16 D=256 decode/prefill 全 swa×logits_cap
+  变体在位**（本模型家族精确 shape）；另有 `gdn_decode`/`gdn_prefill` AOT（GDN
+  线性注意力原生内核——`--mamba-backend flashinfer` 面的观察，本波不评估）。
+- 缺失项全部落在量化/通信面（`fused_moe.core`、MXINT4 Gen、`comm.mnnvl`、
+  `norm.rmsnorm_quant` 族）——均非 attention 主路径依赖。
+- 验证钩子走查：`--attention-backend flashinfer` 无硬验证阻塞（mamba_hook 断言仅
+  `--mamba-backend flashinfer`；model_hook 断言仅 Olmo3；attention_hook 断言仅
+  `--enable-mis`）。
+- flash-attention-mars（FA2 2.6.3+mars 在位）：sglang 1.0.1 backend 选择面无 FA2
+  入口（fa3/fa4/flashinfer/triton/...）→ 无现成路由，不评估（波次 1 结论维持）。
+
+**9.C.3 解锁路径（后续波次候选，本轮不实施；含逐 API 面验证清单与对拍口径）**：
+
+1. sglang 侧把 12 处 `if is_flashinfer_available():` 门内 flashinfer 导入改
+   guarded/lazy（已清点：log_utils / flashinfer_utils(mnnvl) / comm_fusion /
+   flashinfer_backend / flashinfer_mla / cutedsl_mla / trtllm_mla / trtllm_mha /
+   mxfp4_flashinfer_trtllm_moe / compressed_tensors_w4a4_mxint4_moe / mxfp4 等；
+   其中 comm_fusion/muse_spark 已自带守护）。
+2. boot 冒烟：flag=true + `--attention-backend flashinfer`（dense/hybrid 模型各一）。
+3. 数值对拍：div20 口径 vs triton 后端（同构建）。
+4. 性能对拍：矩阵 A/B，3072×1024 饱和带重点（H1 重调后的 triton 为对照基线）。
+5. 判定标准：净收益 > 0 才切；否则维持 triton（H1 已捕获本模型家族的 attention
+   收益，flashinfer AOT fa2 相对重调后 triton 的上限未测——预期价值低到中）。
+
+### 9.D 判定与回退汇总
+
+| 项 | 判定 | 关键数据 | 回退条件/方式 |
+|---|---|---|---|
+| A cuda-graph 默认切换 | ✅ **切默认为开**（decode graph；prefill 保持关） | 45min soak 0 fallback/0 崩溃/0 NMI；VLM 8/8 +27..176%；tp=2 2249/2249 graphed；单流 38→86 tok/s | `SGLANG_BENCH_NO_GRAPHS=1`（bench）/ `--disable-decode-cuda-graph`（服务）恢复双关；提交 b3f2d698a1 可 revert |
+| A prefill graph | ❌ 保持关（指令级定界） | BreakableCUDAGraph `_check_cuda_bindings` hard-require `cuda-python`（NVIDIA-only，本栈无）→ capture 期 ImportError | 平台补丁候选（sdk-patches 面）或上游 lazy-import 化后再评估 |
+| B 27B tp=2 重测 | ✅ 收益确认（H1+H2+graph 合并） | 24/24 格 +51..204%；单流 ~3×；新峰值 591.9；3072 饱和 +51..56% | 无代码变更（数据入档） |
+| C flashinfer/FA 解锁 | ⏸ 本轮不解锁（定界入库） | boot 杀手精确到符号级（9.C.1）；attention 面就绪（9.C.2） | 后续波次按 9.C.3 清单推进；判定标准=净收益>0 |
+| 运维教训（guard 竞态） | 入库 | stale guard 的 release sweep 误杀下一轮刚启动的服务（本波复现一次，波次 1 一次） | 协议强化：kill run 时连带 kill 其 guard；新一轮启动前复核零 stale guard（已反哺技能） |
+
+**波次 2 净效果**：decode cuda graph 切默认开（单流 decode 4B 38→86 / 27B 14→43
+tok/s）；27B tp=2 全矩阵 +51..204%、新峰值 591.9 tok/s（4B 口径 2356→graph 受控
+2624 / VLM 3011）；flashinfer 解锁定界到符号级并给出后续清单。零 NMI、零 GPU
+遗留（每轮测毕按 PID kill + ht-smi 复核，终态 no process found）。
 
 ---
 
