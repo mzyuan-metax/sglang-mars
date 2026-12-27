@@ -449,7 +449,15 @@ class BenchmarkWorker:
                             down_config if down_config is not None else config
                         ),
                     )
-                except (triton.runtime.autotuner.OutOfResources, RuntimeError):
+                except (
+                    triton.runtime.autotuner.OutOfResources,
+                    RuntimeError,
+                    # hpcc: hcTriton codegen/link failures on infeasible
+                    # configs surface as CompilationError (a TritonError,
+                    # not a RuntimeError); skip infeasible configs instead
+                    # of crashing the sweep (tool's documented intent).
+                    triton.runtime.errors.TritonError,
+                ):
                     # Some configurations may be invalid and fail to compile.
                     continue
 
