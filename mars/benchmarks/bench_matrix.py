@@ -300,11 +300,21 @@ def launch_server(model_path, tp, gpu, port, extra_args):
         str(tp),
         "--image-processor-backend",
         "pil",
+        # Prefill graph must stay off on this stack: capture goes through
+        # BreakableCUDAGraph, which requires the NVIDIA-only cuda-python
+        # package (absent here; the scheduler dies at capture). Wave-2
+        # boundary record.
+        "--disable-prefill-cuda-graph",
     ]
-    # CUDA graphs are disabled by default on this stack for stability; the
-    # escape hatch exists for guarded graph experiments (wave-1 H4).
-    if os.environ.get("SGLANG_BENCH_KEEP_GRAPHS", "0") != "1":
-        cmd += ["--disable-decode-cuda-graph", "--disable-prefill-cuda-graph"]
+    # Decode CUDA graph: ON by default (wave-2 validated on real hardware:
+    # 45-min mixed-load soak with zero decode fallbacks / zero crashes,
+    # VLM path and tp=2 verified, single-request decode 38 -> 86 tok/s).
+    # SGLANG_BENCH_NO_GRAPHS=1 restores the wave-1 configuration (both
+    # graphs off) for historical-caliber comparisons. Replaces the
+    # wave-1 SGLANG_BENCH_KEEP_GRAPHS knob (whose drop-both-flags behavior
+    # would enable prefill graphs and trip the boundary above).
+    if os.environ.get("SGLANG_BENCH_NO_GRAPHS", "0") == "1":
+        cmd += ["--disable-decode-cuda-graph"]
     cmd += extra_args
     log = open(f"/tmp/bench-server-{port}.log", "w")
     proc = subprocess.Popen(cmd, env=env, stdout=log, stderr=subprocess.STDOUT)

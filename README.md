@@ -43,8 +43,10 @@ hardware.
 **Not supported / known limitations** (AGENTS.md):
 - hpcc flashinfer (0.2.6) predates APIs sglang 1.0 imports eagerly →
   `SGLANG_IS_FLASHINFER_AVAILABLE=false` routes those paths to Triton/torch
-- CUDA graphs disabled for stability on this stack
-  (`--disable-decode-cuda-graph --disable-prefill-cuda-graph`)
+- CUDA graphs: decode graph ON by default (real-hardware validated: soak +
+  VLM + tp=2); prefill graph stays off on this stack (its capture path
+  requires an NVIDIA-only package). Escape hatch:
+  `--disable-decode-cuda-graph`
 - Fast (torchvision) image processor blocks frontend GPU transfer →
   `--image-processor-backend pil`
 
@@ -99,7 +101,7 @@ bash mars/tests/run_all.sh
 ```bash
 export SGLANG_IS_FLASHINFER_AVAILABLE=false SGLANG_SKIP_SGL_KERNEL_VERSION_CHECK=1
 python -m sglang.launch_server --model-path <hf-model> --tp 1 \
-  --image-processor-backend pil --disable-decode-cuda-graph --disable-prefill-cuda-graph
+  --image-processor-backend pil --disable-prefill-cuda-graph
 curl http://127.0.0.1:30000/generate -H 'Content-Type: application/json' \
   -d '{"text":"The capital of France is","sampling_params":{"temperature":0,"max_new_tokens":16}}'
 ```

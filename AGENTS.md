@@ -184,8 +184,16 @@ Required runtime settings (environment/integration issues, not kernel defects):
    preprocessing in the frontend (HTTP/tokenizer) process; that device transfer blocks in the
    driver on this stack and starves the health checks. The PIL backend keeps preprocessing off
    the frontend GPU path. (Replaces the removed `--disable-fast-image-processor`.)
-2. `--disable-decode-cuda-graph --disable-prefill-cuda-graph` — graphs are disabled for
-   stability on this stack. (Replace the removed `--disable-cuda-graph`.)
+2. CUDA graph policy (wave-2, real-hardware validated 2026-12-27): **decode graph is ON by
+   default** (backend=full) — 45-min mixed-load soak with zero decode fallbacks / zero
+   crashes (Qwen3.5-4B tp=1, 15247 requests), VLM path verified (8/8 cells +27..176%),
+   tp=2 verified (Qwen3.8-27B, all decode steps graphed); single-request decode 38→86
+   tok/s (2.26×). **Prefill graph must stay OFF**: capture goes through BreakableCUDAGraph,
+   which requires the NVIDIA-only `cuda-python` package (absent on this stack — the
+   scheduler dies at capture with an ImportError). Escape hatches: `--disable-decode-cuda-graph`
+   (server flag) / `SGLANG_BENCH_NO_GRAPHS=1` (bench harness; restores the wave-1 both-off
+   configuration for historical-caliber comparisons). (Replaces the removed
+   `--disable-cuda-graph`.)
 3. The venv's `bin` must be on `PATH` — triton's JIT shells out to `ninja` (in `<venv>/bin`).
 4. `SGLANG_IS_FLASHINFER_AVAILABLE=false` — hpcc's flashinfer (0.2.6) predates many APIs
    sglang 1.0 imports eagerly (NVFP4/MXFP4 quantization, `comm.mnnvl`, etc.); disabling it
