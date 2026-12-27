@@ -1,0 +1,365 @@
+{
+  "part": "A",
+  "results": [
+    {
+      "L": 3072,
+      "cfg": [
+        64,
+        32,
+        4
+      ],
+      "status": "ok",
+      "ms": 1.286,
+      "tflops_causal": 30.05,
+      "max_rel_vs_ref": 0.0
+    },
+    {
+      "L": 3072,
+      "cfg": [
+        32,
+        32,
+        4
+      ],
+      "status": "ok",
+      "ms": 2.307,
+      "tflops_causal": 16.76,
+      "max_rel_vs_ref": 0.0
+    },
+    {
+      "L": 3072,
+      "cfg": [
+        64,
+        32,
+        8
+      ],
+      "status": "ok",
+      "ms": 2.583,
+      "tflops_causal": 14.96,
+      "max_rel_vs_ref": 0.0
+    },
+    {
+      "L": 3072,
+      "cfg": [
+        32,
+        32,
+        8
+      ],
+      "status": "ok",
+      "ms": 4.691,
+      "tflops_causal": 8.24,
+      "max_rel_vs_ref": 0.0
+    },
+    {
+      "L": 3072,
+      "cfg": [
+        32,
+        64,
+        4
+      ],
+      "status": "ok",
+      "ms": 13.37,
+      "tflops_causal": 2.89,
+      "max_rel_vs_ref": 0.0013227512827143073
+    },
+    {
+      "L": 3072,
+      "cfg": [
+        64,
+        64,
+        4
+      ],
+      "status": "ok",
+      "ms": 12.062,
+      "tflops_causal": 3.2,
+      "max_rel_vs_ref": 0.0013227512827143073
+    },
+    {
+      "L": 3072,
+      "cfg": [
+        128,
+        32,
+        4
+      ],
+      "status": "ok",
+      "ms": 13.129,
+      "tflops_causal": 2.94,
+      "max_rel_vs_ref": 0.0006613756413571537
+    },
+    {
+      "L": 3072,
+      "cfg": [
+        128,
+        32,
+        8
+      ],
+      "status": "ok",
+      "ms": 1.482,
+      "tflops_causal": 26.08,
+      "max_rel_vs_ref": 0.0
+    },
+    {
+      "L": 3072,
+      "cfg": [
+        16,
+        32,
+        4
+      ],
+      "status": "ok",
+      "ms": 4.21,
+      "tflops_causal": 9.18,
+      "max_rel_vs_ref": 0.0
+    },
+    {
+      "L": 3072,
+      "cfg": [
+        64,
+        16,
+        4
+      ],
+      "status": "ok",
+      "ms": 1.763,
+      "tflops_causal": 21.92,
+      "max_rel_vs_ref": 0.0013227512827143073
+    },
+    {
+      "L": 1024,
+      "cfg": [
+        64,
+        32,
+        4
+      ],
+      "status": "ok",
+      "ms": 0.214,
+      "tflops_causal": 20.07,
+      "max_rel_vs_ref": 0.0
+    },
+    {
+      "L": 1024,
+      "cfg": [
+        32,
+        32,
+        4
+      ],
+      "status": "ok",
+      "ms": 0.324,
+      "tflops_causal": 13.26,
+      "max_rel_vs_ref": 0.0
+    },
+    {
+      "L": 1024,
+      "cfg": [
+        64,
+        32,
+        8
+      ],
+      "status": "ok",
+      "ms": 0.376,
+      "tflops_causal": 11.43,
+      "max_rel_vs_ref": 0.0
+    },
+    {
+      "L": 1024,
+      "cfg": [
+        32,
+        32,
+        8
+      ],
+      "status": "ok",
+      "ms": 0.608,
+      "tflops_causal": 7.06,
+      "max_rel_vs_ref": 0.0
+    },
+    {
+      "L": 1024,
+      "cfg": [
+        32,
+        64,
+        4
+      ],
+      "status": "ok",
+      "ms": 1.798,
+      "tflops_causal": 2.39,
+      "max_rel_vs_ref": 0.0023041474632918835
+    },
+    {
+      "L": 1024,
+      "cfg": [
+        64,
+        64,
+        4
+      ],
+      "status": "ok",
+      "ms": 1.626,
+      "tflops_causal": 2.64,
+      "max_rel_vs_ref": 0.0023041474632918835
+    },
+    {
+      "L": 1024,
+      "cfg": [
+        128,
+        32,
+        4
+      ],
+      "status": "ok",
+      "ms": 1.987,
+      "tflops_causal": 2.16,
+      "max_rel_vs_ref": 0.0005760368658229709
+    },
+    {
+      "L": 1024,
+      "cfg": [
+        128,
+        32,
+        8
+      ],
+      "status": "ok",
+      "ms": 0.269,
+      "tflops_causal": 15.99,
+      "max_rel_vs_ref": 0.0
+    },
+    {
+      "L": 1024,
+      "cfg": [
+        16,
+        32,
+        4
+      ],
+      "status": "ok",
+      "ms": 0.541,
+      "tflops_causal": 7.93,
+      "max_rel_vs_ref": 0.0
+    },
+    {
+      "L": 1024,
+      "cfg": [
+        64,
+        16,
+        4
+      ],
+      "status": "ok",
+      "ms": 0.284,
+      "tflops_causal": 15.11,
+      "max_rel_vs_ref": 0.0011520737316459417
+    },
+    {
+      "L": 256,
+      "cfg": [
+        64,
+        32,
+        4
+      ],
+      "status": "ok",
+      "ms": 0.045,
+      "tflops_causal": 5.95,
+      "max_rel_vs_ref": 0.0
+    },
+    {
+      "L": 256,
+      "cfg": [
+        32,
+        32,
+        4
+      ],
+      "status": "ok",
+      "ms": 0.049,
+      "tflops_causal": 5.48,
+      "max_rel_vs_ref": 0.0
+    },
+    {
+      "L": 256,
+      "cfg": [
+        64,
+        32,
+        8
+      ],
+      "status": "ok",
+      "ms": 0.06,
+      "tflops_causal": 4.5,
+      "max_rel_vs_ref": 0.0
+    },
+    {
+      "L": 256,
+      "cfg": [
+        32,
+        32,
+        8
+      ],
+      "status": "ok",
+      "ms": 0.079,
+      "tflops_causal": 3.39,
+      "max_rel_vs_ref": 0.0
+    },
+    {
+      "L": 256,
+      "cfg": [
+        32,
+        64,
+        4
+      ],
+      "status": "ok",
+      "ms": 0.248,
+      "tflops_causal": 1.08,
+      "max_rel_vs_ref": 0.0010638297535479069
+    },
+    {
+      "L": 256,
+      "cfg": [
+        64,
+        64,
+        4
+      ],
+      "status": "ok",
+      "ms": 0.243,
+      "tflops_causal": 1.11,
+      "max_rel_vs_ref": 0.0010638297535479069
+    },
+    {
+      "L": 256,
+      "cfg": [
+        128,
+        32,
+        4
+      ],
+      "status": "ok",
+      "ms": 0.343,
+      "tflops_causal": 0.78,
+      "max_rel_vs_ref": 0.0010638297535479069
+    },
+    {
+      "L": 256,
+      "cfg": [
+        128,
+        32,
+        8
+      ],
+      "status": "ok",
+      "ms": 0.061,
+      "tflops_causal": 4.38,
+      "max_rel_vs_ref": 0.0
+    },
+    {
+      "L": 256,
+      "cfg": [
+        16,
+        32,
+        4
+      ],
+      "status": "ok",
+      "ms": 0.066,
+      "tflops_causal": 4.1,
+      "max_rel_vs_ref": 0.0
+    },
+    {
+      "L": 256,
+      "cfg": [
+        64,
+        16,
+        4
+      ],
+      "status": "ok",
+      "ms": 0.055,
+      "tflops_causal": 4.88,
+      "max_rel_vs_ref": 0.0021276595070958138
+    }
+  ]
+}

@@ -1,0 +1,109 @@
+{
+  "part": "C",
+  "results": [
+    {
+      "name": "gdn_in_proj_qkvz",
+      "K": 2560,
+      "N": 12288,
+      "prefill": {
+        "ms": 0.9628,
+        "tflops": 200.73
+      },
+      "decode": {
+        "ms": 0.046,
+        "tflops": 1.37
+      }
+    },
+    {
+      "name": "gdn_o_proj",
+      "K": 4096,
+      "N": 2560,
+      "prefill": {
+        "ms": 0.3379,
+        "tflops": 190.66
+      },
+      "decode": {
+        "ms": 0.0449,
+        "tflops": 0.47
+      }
+    },
+    {
+      "name": "mlp_gate_up",
+      "K": 2560,
+      "N": 18432,
+      "prefill": {
+        "ms": 1.4427,
+        "tflops": 200.95
+      },
+      "decode": {
+        "ms": 0.0659,
+        "tflops": 1.43
+      }
+    },
+    {
+      "name": "mlp_down",
+      "K": 9216,
+      "N": 2560,
+      "prefill": {
+        "ms": 0.7221,
+        "tflops": 200.73
+      },
+      "decode": {
+        "ms": 0.0906,
+        "tflops": 0.52
+      }
+    },
+    {
+      "name": "attn_q",
+      "K": 2560,
+      "N": 4096,
+      "prefill": {
+        "ms": 0.3238,
+        "tflops": 198.94
+      },
+      "decode": {
+        "ms": 0.0271,
+        "tflops": 0.77
+      }
+    },
+    {
+      "name": "attn_kv",
+      "K": 2560,
+      "N": 1024,
+      "prefill": {
+        "ms": 0.0917,
+        "tflops": 175.56
+      },
+      "decode": {
+        "ms": 0.013,
+        "tflops": 0.4
+      }
+    },
+    {
+      "name": "attn_o",
+      "K": 4096,
+      "N": 2560,
+      "prefill": {
+        "ms": 0.3381,
+        "tflops": 190.56
+      },
+      "decode": {
+        "ms": 0.0451,
+        "tflops": 0.47
+      }
+    },
+    {
+      "name": "lm_head",
+      "K": 2560,
+      "N": 248320,
+      "prefill": {
+        "ms": 17.9449,
+        "tflops": 217.65
+      },
+      "decode": {
+        "ms": 0.8044,
+        "tflops": 1.58
+      }
+    }
+  ]
+}

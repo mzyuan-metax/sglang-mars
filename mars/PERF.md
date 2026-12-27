@@ -235,7 +235,7 @@ MoE 硬编码 MARLIN runner（`assert is_auto()`）→ 无现成 triton MoE 选�
 
 | 版本 | Qwen3.5-4B text | Qwen3.5-4B vlm | 其他模型 | 备注 |
 |---|---|---|---|---|
-| **1.0.1** | ✅ 完整 | ✅ 完整 | Qwen4 e2e 通过（§5）；Qwen3.8-27B tp=2 完整矩阵 24/24 入库（§5.1）；AWQ 支持路线定界（§5） | 本轮完成；移植 + bring-up + 三处 JIT 修复 + PLE/moe_align 两缺陷修复 |
+| **1.0.1** | ✅ 完整 | ✅ 完整 | Qwen4 e2e 通过（§5）；Qwen3.8-27B tp=2 完整矩阵 24/24 入库（§5.1）；AWQ 支持路线定界（§5）；**波次 1 性能优化完成（§8：24/24 格 +18–56%，单请求 decode 38→57 tok/s，decode cuda graph 实验 38→86 tok/s）** | 本轮完成；移植 + bring-up + 三处 JIT 修复 + PLE/moe_align 两缺陷修复 + 波次 1 优化（§8） |
 | 1.0.0 | ⏳ 待跑 | ⏳ 待跑 | — | 跨版本对照（Qwen3.5-4B 可行） |
 | 0.5.23 | ⏳ 待跑 | ⏳ 待跑 | — | 跨版本对照 |
 
@@ -264,6 +264,274 @@ python mars/benchmarks/summarize_bench.py /tmp/bench-text.json /tmp/bench-vlm.js
 
 bench harness 自带服务器 launch/health-wait/精确 teardown（PID kill，无 pkill -f）；
 JIT 编译经 cu-bridge（`CUDA_HOME` 指向虚拟 CUDA 工具包，ninja 在 venv bin）。
+
+---
+
+## 8. 性能优化波次 1（2026-12-27）
+
+> **模型自选**：Qwen3.5-4B tp=1。理由：① 12-26 已有完整 24 格基线（§2），同口径
+> 对拍可量化收益；② 单卡占用，卡冲突风险最低（真机纪律）；③ 4B 迭代快
+> （启动 ~35 s 热缓存 / 矩阵 ~35 min）。hybrid GDN（24 层 linear + 8 层 full
+> attention，head_dim 256，GQA 16q/4kv，bf16）覆盖 GDN triton kernel + triton
+> attention 两条热路径。Qwen4-35B-A3B tp=2 矩阵未追加（时间盒内优先单卡闭环；
+> 物理约束 tp=2 不算缺口）。
+>
+> **真机纪律**：开工前 NMI 基线 = boot 后 `journalctl -k` 零硬件错误行（机器
+> 06:20 重启后的干净窗口；12-27 早期两次重负载崩溃在案）；全部 GPU 任务经
+> gpu-run 令牌排队 + nmi-breaker 伴跑 + bench-guard 按 PID 释放；一卡一任务串行；
+> 每轮测毕按 PID 精确 kill 并复核 ht-smi（全轮次终态 `no process found`）。
+> 全程零 NMI 复发。
+
+### 8.0 基线复测（同口径回归验证）
+
+24/24 格复测 vs 12-26 记录（§2）：全部单元格偏差 ±2.7% 以内（多数 ±1%）——
+基线可复现，波次 A/B 对拍有效。数据：
+`mars/benchmarks/data/bench-101-qwen35-4b-tp1-text-baseline.json`。
+
+| C | 3072×1024 旧→复测 | 1024×1024 旧→复测 | 256×256 旧→复测 |
+|---|---|---|---|
+| 1 | 37.62→38.32 | 38.02→38.16 | 37.80→38.04 |
+| 8 | 254.29→261.04 | 287.66→285.00 | 286.41→286.27 |
+| 32 | 703.67→710.98 | 995.99→1007.59 | 1016.79→1024.46 |
+| 64 | 884.96→884.10 | 1654.08→1653.91 | 1848.87→1895.25 |
+| 128 | 877.87→879.79 | 1596.67→1599.20 | 1883.90→1871.41 |
+
+### 8.1 组件级剖析（优化前预算分解）
+
+`mars/benchmarks/micro_attn_sweep.py`（真机 GPU1，与基线服务无争用；原始数据
+`data/micro-*.json` / `data/micro3-*.json`）：
+
+- **prefill GEMM**（bf16，M=3072）：175–217 TFLOPS（峰值 240 的 73–90%）——
+  hcBLAS 路径健康，非瓶颈。
+- **decode GEMV**（M=1，全模型线性层合计 ~8.7 ms/step）：lm_head 0.804 ms、
+  mlp_down 0.091、mlp_gate_up 0.066、gdn_in_proj 0.046、o_proj 0.045、
+  attn_q 0.027、attn_kv 0.013。基线 step ~25.7 ms 中 GEMV 占 ~34%
+  （权重 ~8 GB / 1.8 TB/s 理论下限 ~4.4 ms → GEMV 自身效率 ~50%，
+  kernel 库级优化空间，超出本波次范围，记为后续候选）。
+- **extend attention（prefill，D=256，GQA 16/4，bf16，L=3072 零 prefix）**：
+  hpcc 当前 tile (64,32,4) = 22.28 ms / 3.47 TFLOPS（causal 调整）——显著低于
+  D=128 同 kernel 的 ~20 TFLOPS（D=256 tile 效率缺口，见 8.2）。
+- **GemmaRMSNorm（sgl_kernel torch 链）**：0.072–0.27 ms/调用（float 提升 +
+  pow/mean/rsqrt/mul + 降采，~7 kernel/调用）；hcoplib `fused_add_rmsnorm`
+  0.0055–0.064 ms（decode 形状 **13–14×**）。Qwen3.5 每 step 64 次 norm 调用
+  → torch 链 ~4.7 ms/step kernel 时间 + 每调用 Python 派发开销（基线 step 的
+  ~18%+，见 8.5 实测）。
+- **CUDA graph 探针**：hpcc 上 capture/replay 可用且确定（小 kernel 链 eager
+  0.205 ms vs replay 0.216 ms——单链无收益属预期；收益在数百 kernel 的 decode
+  step launch 开销消除，见 8.6）。
+
+### 8.2 H1 attention 后端 / tile 调优
+
+**假设**：3072×1024 饱和带偏低（4B/27B 同模式）与 extend attention 的 64KB-smem
+缩 tile 口径有关；更优 tile 可能有收益。
+
+**8.2.1 kernel 级 sweep**（真机，L=3072/1024/256，D=256，GQA 16/4，bf16，零
+prefix；`data/micro-072646-A.json`、`data/micro-072919-A.json`、
+`data/micro3-d128-A.json`）：
+
+| tile (M,N,warps) | L=3072 ms | L=1024 ms | L=256 ms | 备注 |
+|---|---|---|---|---|
+| (64,32,4) 原默认 | 22.28 | 2.99 | 0.427 | 3.47 TFLOPS @3072 |
+| **(64,16,4) 新默认** | **7.44** | **1.06** | **0.155** | **10.39 TFLOPS @3072；2.7–2.9×** |
+| (32,32,4) | 41.66 | 5.14 | 0.475 | |
+| (64,32,8) | 26.01 | 3.64 | 0.514 | |
+| (64,16,8) | 10.59 | 1.39 | 0.176 | 8 warps 反慢 |
+| (32,16,4) | 15.01 | 1.87 | 0.192 | |
+| (32,64,4) | 57.87 | 7.40 | 0.766 | 大 N tile 反慢 |
+| (16,32,4) | 57.07 | 7.03 | 0.661 | |
+| (64,64,4) | OOR（smem 73728>65536） | OOR | OOR | 64KB 超限 |
+| (128,32,4/8)、(128,16,4) | OOR（77828–90112） | OOR | OOR | 64KB 超限 |
+| (64,8,4) | CompilationError（hcTriton） | — | — | 不支持 |
+
+数值：(64,16,4) vs (64,32,4) max rel ~2.2e-3（bf16 归约序噪声级；原口径 vs
+torch sdpa 参考 rel ~4.1–4.5e-3 同量级）→ 数值等价类内。
+
+**D=128 对照**（`data/micro3-d128-A.json`）：原 (64,32,4) 已最优（L=1024：
+0.214 vs (64,16,4) 0.284；L=256：0.045 vs 0.055）→ **仅改 head_dim=256 分支，
+D≤128 分支不动**（无实测依据不改）。
+
+**实施**：`extend_attention.py` hpcc 分支新增 `Lq == 256 → (64, 16)` 专档
+（head_dim 256 专用；其余分支不变）。
+
+**8.2.2 e2e 对拍**：见 §8.5 全矩阵（H1+H2 合并构建；H1 贡献以 prefill/TTFT
+改善为主——C=1 3072×1024 TTFT 438→284 ms）。
+
+**8.2.3 flashinfer / flash-attention 融合路径评估（定界，本轮不解锁）**：
+- flashinfer-mars 0.2.6+mars 在 venv 在位；`SGLANG_IS_FLASHINFER_AVAILABLE=false`
+  为 bring-up 定界（0.2.6 早于 sglang 1.0 急切导入的 API 面：NVFP4/MXFP4 量化、
+  comm.mnnvl 等）。本轮 microbench 证实 flashinfer.norm 三函数（fused_add_rmsnorm/
+  gemma_rmsnorm/gemma_fused_add_rmsnorm 家族）在 hpcc 可用且与 hcoplib/torch 链
+  数值一致（parity 3.9–5.8e-3 三方一致），但 decode 形状 hcoplib 直连更快
+  （0.0055–0.0060 vs flashinfer 0.0085–0.0088 ms）→ norm 路由选 hcoplib 直连
+  （§8.3）。attention 主路径（extend/decode backend）解锁需逐 API 面验证 +
+  与缩 tile 口径重新对拍，收益预期限于 prefill attention 占比部分——**记录为
+  后续波次候选**（若做：逐 backend 冒烟 + 数值对拍 + 矩阵对拍，env 开关默认关）。
+- flash-attention-mars（FA2 2.6.3+mars 在位）：sglang 1.0.1 attention backend
+  面无 FA2 入口（fa3/fa4/flashinfer/triton/...）→ 无现成路由，不评估。
+- **判定**：H1 收益来自 hpcc tile 重调（8.2.1），非后端切换。
+
+### 8.3 H2 hcoplib 融合算子路由
+
+**热路径审计**（Qwen3.5-4B decode/prefill 逐项；hcoplib 0.4.17 `torch.ops.sgl_kernel.*`
+实测在位清单 + sglang 1.0.1 路由代码走查）：
+
+| 热路径 op | 1.0.1 现状（hpcc） | hcoplib 融合实现 | 路由判定 |
+|---|---|---|---|
+| SiLU/GiLU activation（MLP） | sgl_kernel→hcoplib `silu_and_mul`/`gelu_and_mul`（JIT act 不支持已回退，AGENTS 在案） | 在位（实测 YES） | **已路由**，无需改 |
+| RMSNorm（residual-add + Gemma 风格 w+1） | sgl_kernel torch 链 ~7 kernel/调用（hcoplib 无 gemma 变体，实测 gemma_rmsnorm/gemma_fused_add_rmsnorm=no） | `fused_add_rmsnorm` 在位（标准风格） | **本轮路由**（下） |
+| RMSNorm（非 residual） | torch 链 | hcoplib 无独立 rmsnorm（实测 no） | 保持 torch 链（无融合可用） |
+| rms_norm_dynamic_per_token_quant | —（bf16 无量化路径） | 在位（YES） | 不适用 |
+| concat_mla_k | —（非 MLA 模型） | 在位（YES） | 不适用 |
+| awq_dequantize | —（bf16 ckpt） | 在位（YES） | 不适用（AWQ 路线见 §5） |
+| sampling / decode attention / GDN kernel | triton/JIT（hpcc 口径） | — | 见 H1/H4 |
+
+**实施**：`layernorm.py` GemmaRMSNorm 残差-add 路径 hpcc 门控 → hcoplib
+`fused_add_rmsnorm(x, residual, gemma_weight, eps)`。数学依据：GemmaRMSNorm
+已预计算 `gemma_weight = weight + 1`（`refresh_gemma_weight`，ROCm/vllm 融合
+路径同源 buffer），标准 fused op 在该权重下即 gemma fused-add norm。门控：
+hpcc + bf16 + 2D contiguous；op 缺失/边界异常回退 torch 链（try/except，
+op 边界拒绝先于 kernel launch，无半写风险）。非残差路径与 post_residual_addition
+路径不变。
+
+**数值对拍**（`data/micro3-norm-E.json`）：hcoplib 融合（gemma_weight 预舍入
+bf16）vs torch 链（fp32 现算 1+w）rel 3.9–5.8e-3（bf16 舍入级；与模型自身
+CUDA-graph 融合路径的预计算口径一致）。三后端（hcoplib/flashinfer/torch 链）
+parity 一致。
+
+**e2e 数值口径**（20 探针 temp-0 对拍，`data/div20-baseline.json` /
+`data/div20-opt.json`，两侧同协议空闲服务单请求）：**16/20 逐位一致**；
+4 处分歧 = 2 处随机 input_ids 退化 prompt 的首 token 近 tie 翻转（"的"×64 vs
+"1000…"——输入本身无意义，两侧输出同为退化吸引子）+ 2 处长 completion 晚段
+（前缀 234/298、204/239 字符后）措辞分歧（两侧均连贯、同主题）。判定：bf16
+级数值口径变化（融合 norm 权重预舍入 + tile 归约序）的预期表现，非缺陷
+（缺陷会污染全部探针而非 16/20 逐位一致）；构建内 temp-0 确定性保持。
+
+### 8.4 H3 冷启动 JIT / warm-start
+
+**测量**（`mars/benchmarks/h3_boot.py`；`data/h3-cold.json` / `data/h3-warm.json`）：
+
+| 启动形态 | health 就绪 | 说明 |
+|---|---|---|
+| 冷（空 TRITON_CACHE_DIR + 空 SGLANG_JIT_CACHE_DIR） | **75.3 s** | 全量 triton kernel 重编译 + JIT |
+| 热（默认 ~/.triton/cache + ~/.cache/sglang/jit） | **34.4 s** | 缓存命中 |
+
+**结论**：warm-start 节省 40.9 s（−54%，2.2×）。缓存按 (kernel, 配置) 键控、
+落盘持久（跨重启存活）；模型/配置不变时保持缓存目录即得热启动。历史 98 s
+（12-26，Qwen3-0.6B 冷）与本轮 75.3 s（4B 冷）同属 JIT 编译主导带。
+**操作建议**：部署侧勿清缓存目录；新模型/新配置首启承担一次编译成本。
+
+### 8.5 H1+H2 e2e 对拍（同口径 24 格全矩阵）
+
+同一服务配置（tp=1 GPU0、同 bench 口径、同缓存形态），仅变量 = 构建
+（基线 vs H1+H2）。输出吞吐 tok/s（median 口径同 §2）：
+
+| C | 3072×1024 | 1024×1024 | 256×256 |
+|---|---|---|---|
+| 1 | 56.4 | 56.9 | 57.0 |
+| 2 | 106.2 | 108.3 | 107.6 |
+| 4 | 200.3 | 213.1 | 210.5 |
+| 8 | 387.5 | 419.0 | 415.3 |
+| 16 | 696.6 | 796.2 | 801.7 |
+| 32 | 920.3 | 1437.3 | 1455.7 |
+| 64 | 1127.9 | 1947.7 | 2319.2 |
+| 128 | 1121.7 | 1935.3 | **2355.6** |
+
+对基线复测（§8.0）增幅：
+
+| C | 3072×1024 | 1024×1024 | 256×256 |
+|---|---|---|---|
+| 1 | +47% | +49% | +50% |
+| 2 | +49% | +50% | +50% |
+| 4 | +47% | +50% | +47% |
+| 8 | +48% | +47% | +45% |
+| 16 | +56% | +48% | +48% |
+| 32 | +29% | +43% | +42% |
+| 64 | +28% | +18% | +22% |
+| 128 | +27% | +21% | +26% |
+
+TTFT median（ms）：C=1 3072×1024 438→284（−35%）；C=8 2890→1732（−40%）；
+C=128 3072×1024 86.9 s→68.0 s（−22%）。请求时延 median：C=1 26.8 s→18.1 s
+（−32%）；全格下降。新峰值 **2355.6 tok/s**（C=128 256×256，+26% vs 复测、
++25% vs 12-26 记录）。
+
+**归因**（组件预算对照）：decode step 25.7→17.7 ms（−31%）。H2 融合 norm
+消除 64 次/step 的 torch 链（kernel ~4.7 ms + 每调用 Python 派发开销——
+microbench 单发 kernel 时间低估了链式派发的在位成本，e2e 增幅大于 kernel
+时间单项预测即此因）；H1 缩前缀 attention 时间（prefill/TTFT 改善主因；
+C=16 3072×1024 +56% 为 prefill 占比最高格）。C≥64 饱和带增幅收窄
+（+18–28%）符合预期：饱和带受 GEMM/prefill 算力约束（§8.1 GEMM 已 73–90%
+峰值，非本轮变量）。
+
+数据：`data/bench-101-qwen35-4b-tp1-text-wave1opt.json`（24/24）。
+
+### 8.6 H4 单请求 decode 剖析 + decode cuda graph 实验
+
+**预算分解**（基线 step ~25.7 ms）：GEMV ~8.7 ms（34%）+ norm torch 链
+~4.7 ms kernel + 派发开销 + attention/GDN kernel + sampling + 调度/launch
+开销。优化后（H1+H2）step ~17.7 ms（56.4–57.0 tok/s）。
+
+**decode cuda graph 实验**（`run-e5` 脚本，受控单轮；`SGLANG_BENCH_KEEP_GRAPHS=1`
+bench 通道 + 直启服务双验证；decode graph backend=full，prefill graph 仍关）：
+
+| C | 长度 | 基线 | H1+H2（graph 关） | + decode graph | graph vs 基线 |
+|---|---|---|---|---|---|
+| 1 | 3072×1024 | 38.3 | 56.4 | **76.3** | **+99%** |
+| 1 | 256×256 | 38.0 | 57.0 | **86.1** | **+126%** |
+| 8 | 3072×1024 | 261.0 | 387.5 | 517.9 | +98% |
+| 8 | 256×256 | 286.3 | 415.3 | 746.9 | +161% |
+| 32 | 3072×1024 | 711.0 | 920.3 | 977.8 | +38% |
+| 32 | 256×256 | 1024.5 | 1455.7 | 1981.6 | +93% |
+| 64 | 3072×1024 | 884.1 | 1127.9 | 1159.9 | +31% |
+| 64 | 256×256 | 1895.3 | 2319.2 | **2624.1** | **+39%** |
+
+**稳定性**：8/8 格 rc=0，C=1–64 全程 `cuda graph: True` 无回退、无崩溃、
+无 NMI，teardown 干净（ht-smi `no process found`）。hpcc 上 hybrid GDN 模型
+的 decode graph capture/replay 可用（8.1 探针 + 本实验双证）。
+
+**判定**：decode graph 是本栈已验证的最大单请求收益（38→86 tok/s，2.26×）。
+**本波次默认保持关**（bring-up「graphs disabled for stability」口径无在案
+事故记录，但默认切换影响全栈部署形态；本实验覆盖单模型 C=1–64 decode，
+长时运行/VLM/tp=2 形态未覆盖）→ 建议后续波次：扩展稳定性验证（长时 +
+VLM + tp=2）后切默认。bench 通道已留 `SGLANG_BENCH_KEEP_GRAPHS=1` 受控入口
+（本轮实验即经此通道复现）。数据：`data/bench-101-qwen35-4b-tp1-text-wave1graphs.json`。
+
+### 8.7 判定与回退条件汇总
+
+| 优化项 | 判定 | 关键数据 | 回退条件/方式 |
+|---|---|---|---|
+| H1 extend tile (64,16)@D256 | ✅ 采纳（默认改） | kernel 2.7–2.9×；e2e 全格 +18–56%（§8.5） | e2e 回归 >2% 或数值漂移超预期 → revert 单提交 |
+| H2 gemma rmsnorm → hcoplib 融合 | ✅ 采纳（默认开，hpcc 门控+回退守护） | 13–14×/调用；e2e 同 §8.5；16/20 逐位一致（§8.3） | 同上；或单点回退 torch 链（门控已内置） |
+| H1 后端切换（flashinfer/FA） | ⏸ 本轮不解锁（定界见 §8.2.3） | norm 家族三后端 parity 一致；attention 主路径未验证 | 后续波次候选 |
+| H3 warm-start | ✅ 操作建议（无代码改动） | 冷 75.3 s vs 热 34.4 s（§8.4） | — |
+| H4 decode cuda graph | ✅ 已验证可用，默认保持关（§8.6） | 38→86 tok/s（2.26×），8/8 格稳定 | 默认切换待扩展稳定性验证（后续波次） |
+
+**波次 1 净效果**（Qwen3.5-4B tp=1，同口径）：全 24 格吞吐 +18–56%；单请求
+decode 38→57 tok/s（+49%）；TTFT 全格下降（C=1 3072×1024 −35%）；新峰值
+2356 tok/s（graph 关）/ 2624 tok/s（graph 受控开）。零 NMI、零 GPU 遗留。
+
+### 8.8 波次 1 复现
+
+```bash
+# 真机（air-gapped）。组件剖析（GPU 空闲卡）：
+python mars/benchmarks/micro_attn_sweep.py --part A,C,D,E,G --gpu 1
+python mars/benchmarks/micro_attn_sweep.py --part A --dim 128 --gpu 1
+# 数值对拍（基线/优化构建各一次，同协议空闲服务）：
+python mars/benchmarks/div20.py --port 31021 --tag baseline   # 基线构建
+python mars/benchmarks/div20.py --port 31021 --tag opt        # 优化构建
+# 冷/热启动（H3）：
+TRITON_CACHE_DIR=<空目录> SGLANG_JIT_CACHE_DIR=<空目录> \
+  python mars/benchmarks/h3_boot.py --port 31030 --label cold
+python mars/benchmarks/h3_boot.py --port 31031 --label warm
+# A/B 矩阵（§8.5 口径；graph 实验加 SGLANG_BENCH_KEEP_GRAPHS=1，§8.6）：
+python mars/benchmarks/bench_matrix.py \
+  --model-path /mnt/data1/models/Qwen3.5-4B --tp 1 --gpu 0 --port 31021 \
+  --workload text --concurrency 1,2,4,8,16,32,64,128 \
+  --lengths 3072x1024,1024x1024,256x256 --stream \
+  --output-json /tmp/bench-wave1.json
+```
+
+纪律伴跑（工作区工具，不入仓）：gpu-run 令牌排队、nmi-breaker（重负载伴跑，
+NMI 再现即停手）、bench-guard（按 PID 释放，范围限定本模型进程）。
 
 ---
 

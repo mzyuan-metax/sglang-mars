@@ -1,0 +1,9 @@
+{
+  "part": "G",
+  "results": {
+    "status": "ok",
+    "ms_eager": 0.2049,
+    "ms_graph_replay": 0.2158,
+    "replay_deterministic": true
+  }
+}
