@@ -725,6 +725,174 @@ tok/s）；27B tp=2 全矩阵 +51..204%、新峰值 591.9 tok/s（4B 口径 2356
 
 ---
 
+## 10. 性能波次 3（2026-12-27）：Qwen4-35B-A3B MoE kernel config 调优 + 复测
+
+> 战役轮 1（Boss item 40 / mars-perf item 41）。归因来源：item 11 报告 §6.1
+> #1（MoE 未调优 config，当时评估为最大单一杠杆）。本章 = 调优 config 生成 +
+> 加载机制（含命名先例记录）+ 复测数据 + 判定。复测构建 = 1.0.1 线（PR #5
+> 已合并），与 item 11 口径一致。**本章结论为诚实负结果 + 机制资产**：调优
+> 增益一致正向但微小（+0.1..+4.2%），批扩展平台化未变——平台化主因在
+> kernel 级（QSA/GDN/comm），非 MoE config。
+
+### 10.1 背景
+
+item 11 实测发现：Qwen4-35B-A3B tp=2 服务的 server log 明示
+`Using default MoE kernel config. Performance might be sub-optimal! Config file
+not found at .../triton_3_6_0/E=256,N=256,device_name=<X 系设备>.json`
+——fused_moe triton kernel 以未调优默认启发式运行（E=256 专家、tp=2 分片
+N=256、bf16）。波次 1 教训适用假设：htcore 上默认 tile 参数大概率不适配
+（(64,16) 比 (64,32) 快 2.7-2.9× 的实测先例），且批扩展平台化（c1→c32 仅
+2.8×）与未调优 kernel 强相关——本轮验证该假设。
+
+### 10.2 调优 config 生成（真机）
+
+- **工具**：`benchmark/kernels/fused_moe_triton/tuning_fused_moe_triton.py`
+  （sglang 自带调优器，上游逻辑零改动运行）。
+- **ray 缺失适配**：离线栈 venv 无 ray（调优器 main() 依赖 ray 分发 worker）
+  → 最小 local-executor ray stub（ray/__init__.py + experimental.tqdm_ray，
+  单进程内联执行 .remote() 调用面：remote/init/available_resources/get/
+  get_gpu_ids），调优器本体未改。stub 为运行环境物料（不入仓）。
+- **调优器 hpcc 补丁**（随 PR，commit B）：except 子句增加
+  `triton.runtime.errors.TritonError`——hpcc 上不可行 config 的 hcTriton
+  codegen/link 失败以 CompilationError（TritonError 直系，**非** RuntimeError；
+  triton 3.6 层级真机核验：OutOfResources 与 CompilationError 均 TritonError
+  直系）surfacing，原 `(OutOfResources, RuntimeError)` 捕获面会令整轮 sweep
+  崩溃；补丁符合调优器自身注释意图（"Some configurations may be invalid and
+  fail to compile" → skip）。
+- **搜索空间**：全 grid 1920 configs（stages{2-5}×M{16-256}×K{64-256}×
+  N{32-256}×warps{4,8}×group{1,16,32,64}）→ 64KB smem 一阶公式过滤
+  （num_stages×(M×K+K×N)×2 ≤ 65536，bf16）→ **368 configs**。BLOCK_M=256
+  全被公式排除（256×64 单 tile 即满预算）。公式只用于可行性预筛（公式
+  低估 smem → 保留集是可行集超集，运行时 OOR skip 兜底）；**性能判定全部
+  实测，无外推**（波次 1 教训）。搜索空间文件随 PR 入 data/。
+- **形状口径**：E=256、N=256（moe_intermediate_size=512，tp=2 gated →
+  w2 N=512/2=256，与 server 缺失 log 完全一致）、hidden=2048、topk=8、
+  bf16；shared-experts fusion 两态经 get_model_config 实证同形（N=256）。
+- **batch sizes**：1,2,4,8,16,32,64,128,256,512,1024,2048,4096（13 档，
+  decode→graph 捕获范围→prefill chunk 全覆盖；server 按最近档查表）。
+- **运行**：单卡（分片形状 tp 不变性——每卡独立跑分片 kernel，无卡间通信
+  参与 kernel 本体）；taskset 16 核 + nice 10；gpu-run 令牌 + nmi-breaker
+  伴跑；总时长 ~24min（1465s：bs=1 编译相 + 余 12 档缓存热）。
+- **产物**：13 档全出。小批 winner（bs=1/2）：M=16,N=32,K=64,GM=64,
+  warps=4,stages=3；中批（bs=8-128）：M=16,N=64,K=64,warps=4；大批
+  （bs=4096）：M=128,N=128,K=64,GM=1,warps=8,stages=2。htcore 小 tile
+  偏好与波次 1 attention tile 教训同向。
+- **对照基线（默认启发式）**：get_default_config bf16 路径——decode 侧
+  （M≤E）默认已是 M=16,N=32,K=64,GM=1（与 tuned bs=1 近似，仅 GM/warps/
+  stages 差异）；M>E 默认 M=64,N=64,K=32,GM=8（与 tuned 大批 winner 差异
+  显著）。→ 预判 decode 小批增益有限、prefill/大批增益空间大（复测证实
+  decode 侧确实微小，见 §10.4）。
+
+### 10.3 加载机制与命名先例记录（设备名代际别名）
+
+**红线冲突**：loader 文件名由设备名派生（get_device_name().replace(" ","_")），
+而 audit 红线 X 系型号串全仓禁止（GPU_RE=X[0-9]{3}，全树检查含源码/注释；
+htcore+数字同禁）。仓内此前无任何 X 系设备 config 先例（上游仅 NVIDIA/AMD
+名）。功能上 config 文件名必须含设备标识 → 冲突真实存在，端上决策门裁决。
+
+**裁决链**（lead 转 mzyuan，2026-12-27）：方案 (a)——get_config_file_name 内
+hpcc-gated 设备名→代际 token 别名（单函数改、写读两侧同源自动一致、上游/
+NVIDIA 路径零改动、镜像可发货）；token = **MarsGen1**（mzyuan 拍板：代际天然
+唯一可顺延、红线干净、无需例外先例）。
+
+**绑定位置的二次修正**（红线口径扩展到 PR 文/注释后）：设备名→token 的绑定
+key 本身就是型号串，**任何入仓形态**（含代码注释）都触红线 → 绑定表移出仓源，
+改由部署环境供给：
+
+```python
+# fused_moe_triton_config.py（模块级）
+_is_hpcc = "mars" in torch.__version__          # 仓内既有检测惯例
+
+def _hpcc_device_gen_alias(device_name: str) -> str:
+    """设备名 -> MoE config 代际 token 的绑定由部署环境供给（仓内零型号串）：
+    SGLANG_HPCC_MOE_DEVICE_ALIAS="<sanitized-device-name>=<token>;..."
+    sanitized-device-name = get_device_name() 空格转下划线。未设/未命中 →
+    原名直通（非 hpcc 平台永不到达此函数）。"""
+    spec = os.environ.get("SGLANG_HPCC_MOE_DEVICE_ALIAS", "")
+    ...  # 分号分对、等号分键值、strip、未命中直通
+# get_config_file_name 内：device_name = _hpcc_device_gen_alias(device_name)（_is_hpcc 门控）
+```
+
+**架构信号判代评估**（leader 邀请评估后否决入仓信号方案）：真机探测运行时
+信号——gcnArchName/name 均返回型号串本身（触红线）；compute capability
+(8,0) 无法判别代际（未来代 capability 未知）；pci_device_id 本上下文读 0
+（无意义）；mp_count/total_memory 属隐式硬件指纹（对未来代是外推，违反
+实测纪律）。结论：本栈无干净的非推测性入仓判代信号 → 部署供给绑定是红线
+干净路径（部署显式声明自己的绑定；未设时既有 "config not found" warning
+提供可观测性）。
+
+**代际映射表（通用描述，mzyuan 要求的先例记录）**：
+
+| token | 代际 | 状态 |
+|---|---|---|
+| MarsGen1 | 当前代 Mars GPU 架构（本部署目标） | 已用（本轮 config） |
+| MarsGen2 | 下一代架构 | 预留（未部署；出现时一行映射扩展） |
+| MarsGenX | 未识别代际 fallback | 保留（audit-clean） |
+
+**验证**：别名逻辑 6/6 测试（未设直通/多代际对/未命中直通/畸形对直通/
+空白剥离）；红线自检：文件过 audit 词边界模式 + 更严的无边界 X[0-9]{3} +
+htcore+数字 + 厂商标识四重检查零命中（文件内仅存上游预置的 AMD 架构常量名，
+audit \b 模式不匹配且属上游内容未触碰）；端到端：server log 双 rank
+`Using MoE kernel config from .../triton_3_6_0/E=256,N=256,device_name=MarsGen1.json.`
++ `Using default MoE kernel config` 计数 0 + down kernel 复用标记（预期，
+本轮只调 up config）。最终形态（env-var 版 loader + 部署绑定）验证 boot
+复核同一加载标记（run-verify-final，结果见 §10.4 稳定性段）。
+
+### 10.4 复测（item 11 同口径，31 格 = text 21 + VLM 10）
+
+**三方对比（text，tok/s；Δ 为 tuned vs item-11 默认）**：
+
+| C | io256x256 | io1024x1024 | io3072x1024 |
+|---|---|---|---|
+| 1 | 40.38 (+2.5%) | 40.87 (+0.7%) | 40.28 (+0.1%) |
+| 2 | 55.65 (+1.4%) | 56.59 (+0.2%) | 55.45 (+0.6%) |
+| 3 | 54.53 (+2.1%) | 55.26 (+1.2%) | 54.19 (+0.5%) |
+| 4 | 73.00 (+0.2%) | 72.77 (+0.9%) | 71.50 (+1.6%) |
+| 8 | 91.88 (+0.6%) | 92.84 (+1.4%) | 90.38 (+1.3%) |
+| 16 | 103.26 (+0.3%) | 103.77 (+0.9%) | 100.84 (+1.1%) |
+| 32 | 110.88 (+1.0%) | 111.06（新格） | 108.06（新格） |
+
+**19/19 个 A/B 格一致正向（+0.1..+2.5%），无一格回退**；vs vllm 0.36 缺口
+不变（-73..-92%——vllm 优势来自 MTP spec decode + 栈级批扩展，非 MoE tile）。
+
+**VLM/mm224（10 格）**：C=1 40.22（**+4.2%**，全场最大增益——图像 prefill
+路径受益最明显）、C=8 92.47（+0.6%）、C=32 113.39（+1.0%）、C=128 91.15
+（+0.9%）；mamba 并发上限效应在 C≥40 不变（平台 ~91-92、TTFT 94s/188s @
+C=64/128——上限与 MoE config 正交，符合预期）。
+
+**批扩展性（核心观察项）**：tuned c1→c32 = **2.75×**（item-11 默认 2.79×）
+——平台化**未变**（~110 tok/s 带，C=32 三个 io 维度 108-111 一致）。
+
+**TTFT / prefill 不受损**：长输入 prefill 微改善（C=1 io3072x1024：401ms vs
+418ms；C=2：703 vs 726ms）；短输入中性。
+
+**稳定性**：decode cuda graph **1565 步 True / 0 fallback**（tuned config +
+graph 交互干净）；31 格全部完成且强制全长生成（tuned 路径的全矩阵功能验证）；
+最终形态验证 boot（env-var loader）复核同一加载标记 + 生成连贯（算术探针
+"17+25" → "42."）；按 PID 释放 + ht-smi 复核（no process found、零遗留
+进程/guard）；**全程零 NMI**（nmi-breaker 伴跑零触发）。
+
+### 10.5 判定
+
+1. **归因 #1 定论性负结果**：批扩展平台化**不是** MoE 未调优 config 造成的
+   ——默认启发式对该模型已近 htcore 最优（小批 tuned winner 与默认几乎同
+   型），调优后平台带纹丝不动（2.75× vs 2.79×）。item 11 §6.1 #1 的
+   「最大单一杠杆」评估**被实测推翻**（波次 1 教训的又一例：假设必须实测
+   检验，log 里的 "sub-optimal" warning 不等于性能杠杆）。平台化主因指向
+   kernel 级 decode 路径（QSA/GDN/comm）——定界需专项 microbenchmark profiling
+   轮（波次 1 kernel sweep 方法直接适用），候选后续波次。
+2. **调优 config 保留入库**：机制价值成立——19/19 格一致正向（虽微小）、
+   零回退、加载链路全验证（MarsGen1 命名 + 部署绑定 + 双 rank 加载标记）、
+   调优工具链 hpcc 化完成（ray stub + TritonError 补丁 + smem 过滤搜索空间，
+   未来任何 MoE 形状可复跑）。vs vllm 缺口的主因（spec decode + 栈级批扩展）
+   不变，与轮 2（MTP 内核）/轮 3（显存预算重平衡）路径正交。
+3. **轮 2/3 衔接**：轮 2（MTP spec-verify 内核定界）不受影响——独立边界，
+   隔离 harness 已实证根因（=f 约束 vs htcc lld；软件回退数值正确 3.89e-03），
+   上下文包就绪可交 mars-ops；轮 3（mamba 上限显存重平衡）不受影响。
+4. **命名先例**（mzyuan 要求记录）：设备名→代际 token 绑定 = 部署环境供给
+   （仓内零型号串）；token MarsGen1 = 当前代 Mars GPU 架构（本部署目标），
+   Gen2 预留；完整决策链见 §10.3。一行改名可逆性保留至合并门。
+
 ## 附：历史基线（2026-12-26 优化轮 #17，serve 面首闭环）
 
 Qwen3-0.6B（bf16，tp=1）serve 基线：health 就绪 98 s（冷启动 JIT 主导）；
