@@ -156,24 +156,51 @@ VLM 组：224×224 测试图 + 文本 prompt，OpenAI `/v1/chat/completions`，s
 | Qwen3.5-4B | ✅ **支持** | 完整基准 | tp=1 text 24 + vlm 16 单元格全通过；temp 0 确定性；tp=2 冒烟 3 单元格 |
 | Qwen3.8-27B | ✅ **支持（tp=2）** | 端到端通过 + 部分基准 | tp=1 物理 OOM（51.75 GiB 权重 > 单卡可用）；tp=2 生成通过（C=1 × 3 长度，decode ~10–14 tok/s）；完整 24 单元格矩阵运行中 |
 | Qwen4-35B-A3B | ✅ **支持（tp=2）** | 端到端通过 + 内核级矩阵 | 106 GB > 单卡 → tp=2 必需（物理约束）；两缺陷修复后 e2e 通过（2026-12-27，health ~55 s，`/generate` + `/v1/chat/completions` 连贯，17+25 → "42."）；隔离 fused_moe 矩阵 0/9 崩溃、数值 rel ≤ 0.6% |
-| Qwen3-30B-A3B-**AWQ** | ❌ **不支持（AWQ 量化路径）** | 缺口定界 | 阻塞在 AWQ Marlin 内核（htcc 不支持 64 位 `"l"` asm 约束），**非模型架构问题**：同架构 bf16 MoE 路径已经 Qwen4 验证支持；若有 bf16 版权重预期可服务（真机无此 ckpt，未实测）。完整支持需 Marlin 内核移植（独立工程）。 |
+| Qwen3-30B-A3B-**AWQ** | ⚠️ **可支持（dequantize→bf16 路线，tp=2，待真机验证）** | 深入调研定界（2026-12-27） | **Marlin 快速路径 ❌**：GEMM 模板深度绑定 NVIDIA tensor core PTX（`mma.sync.m16n8k16.bf16` + `ldmatrix.m8n8` + 16×`"f"`/3×`"l"` 约束），htcore1000 不兼容，完整移植属独立工程。**AWQ 格式本身 ✅ 可支持**：hcoplib 原生 `awq_dequantize(qweight, scales, qzeros)` 在位（厂商编译），dequantize→bf16 后走已验证的 bf16 linear/fused_moe（tp=2，61 GB）；路线与验证计划见下方「AWQ 支持路线」。 |
 
-判定纪律：「不支持」仅授予**有明确缺口定界**的路径（如 AWQ Marlin）；物理约束（显存）标注为
-tp 需求而非不支持；未实测的组合（如 bf16 Qwen3-30B-A3B）不判定，待 ckpt 到位后实测。
+判定纪律：「不支持」仅授予**有明确缺口定界**的路径；定界必须下沉到**指令/约束级**而非
+「内核名级」——AWQ 案例即修正示例：初判「AWQ 不支持」下沉调研后发现墙只在 Marlin GEMM 的
+NVIDIA tensor core PTX（`mma.sync`/`ldmatrix`/`"f"`/`"l"`），AWQ 格式本身经 dequantize→bf16
+可支持（判定由 ❌ 修正为 ⚠️ 可支持）。物理约束（显存）标注为 tp 需求而非不支持；未实测的
+组合不判定，待实测后回填。
 
 | 模型 | 类型 | tp=1 | 状态 / 阻塞原因 |
 |---|---|---|---|
 | Qwen3.5-4B | 多模态 (qwen3_5) | ✅ | **完整基准**（text 24 + vlm 16 单元格） |
-| Qwen3-30B-A3B-AWQ | 纯文本 (qwen3_moe, AWQ) | ❌ | **AWQ Marlin 阻塞**：JIT Marlin 内核（repack + GEMM + template）依赖 64 位 `"l"` asm 约束，htcc 不支持（仅 32 位整数寄存器约束）。完整支持需 Marlin 内核移植（超出本轮范围）。 |
+| Qwen3-30B-A3B-AWQ | 纯文本 (qwen3_moe, AWQ) | ❌ | **Marlin 快速路径阻塞**（NVIDIA TC PTX 墙，见下）；**dequantize→bf16 支持路线已定界**（tp=2，61 GB bf16；hcoplib `awq_dequantize` 在位），待真机验证。自动转换 `awq_marlin` 会在 JIT 编译期失败（`marlin.cuh` `"l"` 约束，2 errors/htcore1000）——服务需走支持路线而非默认路径。 |
 | Qwen3.8-27B | 多模态 (qwen3_5, hybrid mamba) | ❌ | **tp=1 OOM**：27B 权重 51.75 GiB 加载后 `total_rest_memory=-5.28 GB`，hybrid mamba 状态缓存放不下。**tp=2 必需**（物理约束）；tp=2 生成已通过，完整矩阵运行中。 |
 | Qwen4-35B-A3B | 多模态 (qwen4_moe) | ❌ | **tp=2 必需**（~70 GB 权重 > 单卡 64 GiB，物理约束）。1.0.1 曾阻塞于两处缺陷：PLE host table（已修，pin_memory 路由）与单 CTA `moe_align` JIT 内核在 64-lane warp 上的前缀和错误（已修，32-lane 分段约定；详见 AGENTS.md）。修复后内核级验证通过（align 对拍 CPU 参考全 PASS；隔离 fused_moe 矩阵 4/9 崩溃 → 0/9 且数值 rel ≤ 0.6%）；**服务端 e2e 通过（2026-12-27）**。 |
 | 所有 tp=2 | — | ✅ | 外部 VLLM 占用已于 2026-12-27 00:49 释放；Qwen4 e2e 通过，Qwen3.8-27B 完整矩阵运行中。 |
 
-**AWQ Marlin 缺口定性**：`sgl_kernel_jit_awq_marlin_repack` / Marlin GEMM 使用 `cp.async` +
-64 位指针 `"l"` 约束及打包权重 64 位加载/MMA。htcc 内联汇编仅支持 32 位整数寄存器约束
-（`=r`/`"n"` 等），`=f`/`=h`/`=l` 均拒绝。repack 的 `cp_async4` 可软件回退（同步 16B 拷贝），
-但 Marlin GEMM（`marlin_template.h`）深度依赖 64 位 asm，完整移植属独立工程。当前 AWQ 模型
-（Qwen3-30B-A3B-AWQ）在本栈不可服务；bf16 模型不受影响。
+**AWQ 支持路线（2026-12-27 深入调研定界）**：
+
+*墙的精确定位（Marlin 快速路径）*：默认路径自动转换 `awq_marlin`（ckpt 为 awq/gemm/4bit/
+group128/zp=true，`check_marlin_supported` 在 capability 8.0 下通过）→ JIT 编译
+`marlin.cuh` 失败：`cp_async4`/`cp_async4_pred` 的 2 处 `"l"(glob_ptr)` 64 位指针约束被
+htcc 拒绝（真机日志：2 errors compiling for htcore1000）。但墙远不止此：GEMM 本体
+`marlin_template.h`（dense 与 MoE 两份同构）含 `mma.sync.aligned.m16n8k16.row.col.f32.bf16`
+×2 + `ldmatrix.sync.aligned.m8n8.x1/x2/x4` + 16×`"f"` 约束 + 3×`"l"`；连 MoE decode 的
+`marlin_moe_gemv.cuh` 也用 `mma.sync`。htcore1000 用自有 16×16×16 MMA，不接受 NVIDIA
+tensor core PTX——Marlin 快速路径完整移植 = MMA 流水线重写（独立工程），此半结论维持。
+
+*AWQ 格式本身可支持*：dequantize 数学与 Marlin 无关。hcoplib 0.4.17 原生提供
+`sgl_kernel.gemm.awq_dequantize(qweight, scales, qzeros)`（厂商编译，零点支持 ✓；另有
+triton 回退 `awq_dequantize_triton`）。sglang 1.0.1 非 Marlin 路由现状：linear 层 =
+逐 forward `awq_dequantize` + `torch.matmul`（`AWQLinearKernel.apply`，无 Marlin 依赖）；
+MoE 层 = 普通 `AWQConfig` 在 GPU 上不支持（`get_moe_scheme` 仅 NPU），`AWQMarlinConfig`
+MoE 硬编码 MARLIN runner（`assert is_auto()`）→ 无现成 triton MoE 选项。
+
+*支持路线（两候选，共享 dequantize 数学）*：
+- **R1 离线 bf16 转换（推荐先行）**：一次性工具把 AWQ ckpt 转为 bf16 safetensors
+  （~61 GB，/mnt/data1 余 4.6T 充足），按标准 bf16 模型 tp=2 服务——**零 sglang 代码改动**，
+  全部走已验证 serving 路径；转换数值可对拍 sglang 自带 dequantize（linear 层抽样）。
+- **R2 进程内加载期 dequantize**：hpcc 门控的 AWQ MoE scheme（`process_weights_after_loading`
+  里 dequantize w13/w2 → bf16，切标准 triton fused_moe runner），~150 行移植面；无额外磁盘。
+- 性能预期：bf16 路线无 4bit 带宽优势，但 Qwen3-30B-A3B 仅 3B 激活参数（decode 每 token
+  读 ~6 GB bf16 vs Qwen3.8-27B dense ~54 GB）——decode 预期显著快于 27B 的 ~10–14 tok/s
+  （待实测）。
+- 验证计划（GPU 排队中）：① hcoplib `awq_dequantize` 正确性/ dtype 对拍（返回类型注解
+  ByteTensor 可疑，需实证）；② R1 转换工具 + 抽样层对拍；③ tp=2 e2e `/generate` 冒烟。
 
 ---
 
