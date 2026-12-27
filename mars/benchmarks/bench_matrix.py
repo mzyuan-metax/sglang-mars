@@ -300,9 +300,12 @@ def launch_server(model_path, tp, gpu, port, extra_args):
         str(tp),
         "--image-processor-backend",
         "pil",
-        "--disable-decode-cuda-graph",
-        "--disable-prefill-cuda-graph",
-    ] + extra_args
+    ]
+    # CUDA graphs are disabled by default on this stack for stability; the
+    # escape hatch exists for guarded graph experiments (wave-1 H4).
+    if os.environ.get("SGLANG_BENCH_KEEP_GRAPHS", "0") != "1":
+        cmd += ["--disable-decode-cuda-graph", "--disable-prefill-cuda-graph"]
+    cmd += extra_args
     log = open(f"/tmp/bench-server-{port}.log", "w")
     proc = subprocess.Popen(cmd, env=env, stdout=log, stderr=subprocess.STDOUT)
     return proc, cmd
