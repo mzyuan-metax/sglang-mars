@@ -422,6 +422,11 @@ def tilelang_qsa_mqa_prefill(
         heads=heads,
         head_dim=head_dim,
         block_q=block_q,
+        # Mars HTHPCC: 64KB shared memory per block — the default 3 pipeline
+        # stages overflow it for the Qwen4 indexer shape (81920B requested).
+        # Mirrors the 0.5.21 num_stages=1 adaptation and the sparse_attn
+        # _get_best_config guard.
+        num_stages=1 if ("mars" in torch.__version__) else 3,
         dtype=_TILELANG_DTYPES[scoring_dtype],
     )(
         q_padded.reshape(-1, head_dim),
