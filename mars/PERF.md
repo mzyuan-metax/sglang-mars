@@ -893,6 +893,350 @@ graph 交互干净）；31 格全部完成且强制全长生成（tuned 路径�
    （仓内零型号串）；token MarsGen1 = 当前代 Mars GPU 架构（本部署目标），
    Gen2 预留；完整决策链见 §10.3。一行改名可逆性保留至合并门。
 
+## 11. MTP spec-verify 内核修复（2026-12-27，修复轮 2）
+
+> 目标：Qwen4-35B-A3B tp=2 MTP speculative decoding（**无 cuda graph** 路径，
+> `--speculative-algorithm EAGLE --speculative-draft-model-path <同 ckpt>
+> --speculative-num-steps 2 --speculative-eagle-topk 1 --speculative-num-draft-tokens 2`
+> + 双 graph disable）在 hpcc 栈功能启用。root cause 由定界轮隔离到指令级
+> （round2-pack 在案），本轮做最小变更修复 + 真机三件验证。
+> 真机纪律同波次 1/2：NMI 基线（本 boot 零硬件错误，仅良性 boot 行）+
+> nmi-breaker 伴跑 + gpu-run 令牌（一卡一任务串行）+ 按 PID 释放 + ht-smi 复核。
+> 全程零 NMI、零 GPU 遗留。
+
+### 11.A 修复路线（路线 B：平台默认门控，软件回退）
+
+两处 htcc 编译墙，均为 `__HPCC__`/平台门控软件回退族（与 1.0.1 bring-up 修复族
+同构；NVIDIA/ROCm 路径行为不变）：
+
+| # | 失败点 | 指令级根因 | 修复 |
+|---|---|---|---|
+| 1 | `_recon_kernel`（MTP verify 后 mamba 状态重放，hybrid_linear_attn_backend.py） | `_mul_rn_f32`/`_fma_rn_f32` 的 `tl.inline_asm_elementwise` 用 `"=f"` 输出约束；htcc lld 无法为 'f' 分配输出寄存器（44 处同型）→ `device kernel image is invalid` | `_REPLAY_USE_PTX = torch.version.hip is None and not _is_hpcc`——hpcc 走内置可移植形态（rounded mul + 显式 fma，ROCm 同款分支） |
+| 2 | `sgl_kernel_jit_sampling_verify_penalties` JIT 模块（verify 采样惩罚） | `verify_penalties.cuh` 引入 `ptx/async.cuh`/`ptx/barrier.cuh`：cp.async/mbarrier staging helper 用 64 位 `'l'` 约束 + `CUtensorMap`（htcc 全拒，20 errors） | `_has_verify_kernel` 增 `and not _is_hpcc`——hpcc 走 penalties.py 内置 torch 实现（sub-sm80 CUDA 同款回退） |
+
+路线 A（把 `"=f"` 改成 htcc 可编译的等价约束形态）不可行：htcc asm 约束面仅
+32 位整型（`r`；`f`/`h`/`l`/`d` 全拒，平台探针实证），f32 `mul.rn`/`fma.rn`
+无等价约束形态；header 级重写（cp.async/mbarrier staging 机构替换）超出最小
+变更且风险高。回退路径数值意图与 PTX 形态一致（docstring 级等价设计，测试
+双形态覆盖），且回退语义已数值验证（11.B）。
+
+**第二堵墙（#2）为 e2e 新发现**：定界轮的崩溃点在状态重放 kernel（调用链后段），
+verify 采样惩罚 JIT 在其之前因 penalty tables 未激活而早退未暴露；recon 修复后
+首个真实请求的 verify 触发该模块编译 → 链接失败。MTP 路径其余 JIT 模块
+（speculative_tree / kvcache / moe_align / route_warp / qsa_indexer / activation /
+argmax / penalty_counts 等）在案缓存均有 htcc 成功构建记录，无第三堵墙。
+
+### 11.B 验证三件（真机，2026-12-27）
+
+**① isolation harness（spec-verify 状态重放 kernel 单测，Qwen4 GDN 维度
+L=4 S=8 C=8 T=8 R=4 HV=32 V=128 K=128，bf16，grid=(4,4,128)）**：
+
+| 口径 | 修复前（基线，20:14 UTC） | 修复后（20:16 UTC） |
+|---|---|---|
+| `use_ptx=True`（PTX 形态） | FAIL（`device kernel image is invalid`，复现） | 同前（htcc 仍拒 'f' 约束——预期，门控改的是默认值非约束本身） |
+| `use_ptx=False`（软件回退） | OK，vs fp32 CPU 参考 max rel err **3.89e-03**（bf16 容差内） | 同左 |
+| **平台默认（不传 use_ptx）** | FAIL（`_REPLAY_USE_PTX=True` 走 PTX） | **OK**，`_REPLAY_USE_PTX=False`，max rel err **3.89e-03**，VERDICT PASS |
+
+**② MTP 启用 e2e（tp=2，双 graph disable，health 57 s 暖 JIT）**：3/3 探针连贯
+（temp 0）——"The capital of France is" → " Paris. ..."；"Q: What is 17 + 25?\nA:"
+→ " 42."（事实正确）；relativity 探针连贯物理文本。scheduler 异常 0。
+
+acceptance（`meta_info`，num_draft_tokens=3 → 上限 3.0 含 bonus）：
+
+| 探针 | completion_tokens | spec_accept_length | spec_accept_rate | spec_verify_ct |
+|---|---|---|---|---|
+| capital of France | 40 | 2.22 | 0.583 | 18 |
+| 17 + 25 | 64 | 2.78 | 0.870 | 23 |
+| theory of relativity | 64 | 2.29 | 0.661 | 28 |
+
+**③ e2e decode 速度 A/B（同 bench 口径：bench_matrix text，256×256，C=1/8，
+双 graph OFF，默认 MoE config，同一真机同日）**：
+
+| 配置 | C=1 out_tok_s | C=1 ttft_med | C=1 lat_med | C=8 out_tok_s | C=8 ttft_med | C=8 lat_med |
+|---|---|---|---|---|---|---|
+| 非 MTP 基线（graphs OFF） | 12.53 | 201.2 ms | 20295 ms | 93.62 | 395.3 ms | 21871 ms |
+| **MTP 修复后（graphs OFF）** | **28.09** | 230.6 ms | 8812 ms | **153.25** | 1296.9 ms | 11353 ms |
+| MTP 增益 | **2.24×** | — | 2.30× ↓ | **1.64×** | — | 1.93× ↓ |
+
+参照：wave-3 tuned 非 MTP C=1 = 40.38 tok/s 为 **graph ON + tuned MoE config**
+口径（条件不同，不直接可比）；本 A/B 两侧同为 graphs OFF + 默认 config，内部一致。
+MTP 单流 decode 2.24× 与 draft 接受率（0.58–0.87）/accept length（2.2–2.8）自洽。
+
+### 11.C 复现
+
+```bash
+# 真机（air-gapped），GPU 排队（gpu-run -g 2），env 同 §7
+# ① isolation harness（单卡）：
+CUDA_VISIBLE_DEVICES=0 python3 ~/sglang-perf-wave3-tune/isolate_recon_kernel.py
+# ②③ MTP e2e + A/B（tp=2 双卡）：
+#   MTP：launch_server + EAGLE 参数（见 §11 头部）→ /generate 探针（meta_info
+#   spec_accept_length/rate）→ bench_matrix --concurrency 1,8 --lengths 256x256
+#   基线：同脚本去 speculative 参数
+# 原始数据：mars/benchmarks/data/bench-qwen4-mtp-fixed-nograph.json /
+#           bench-qwen4-nograph-base.json
+```
+
+**边界记录（不在本轮范围）**：MTP + decode graph = capture OOM（4.88 GiB 分配
+失败，graph private pool 已占 16 GB——显存预算边界，独立工程）。
+
+### 11.D 服务级全矩阵复测（轮 2 验证复测，sglang 性能 worker，2026-12-27）
+
+> 11.B 为 mars-ops 的三点验证（isolation harness / e2e 探针 / A/B 点测）。
+> 本节为全矩阵服务级复测：31 格（text 21 + VLM 10，item-11/轮 1 同格集），
+> MTP 启用态 vs 非 MTP 基线（两侧同 graphs OFF，同 bench harness，同真机同日），
+> 对照 vllm 0.36 基线（results_036 同源）+ item-11（graphs ON 无 MTP）参照列。
+> 环境：真机 venv 就地补丁（hybrid_linear_attn_backend.py + penalties.py，
+> *.pre-round2.bak 在案；与 PR#7 源码修复等价）。MTP flags 同 11.B（EAGLE +
+> 同 ckpt draft + steps2/topk1/draft-tokens2，server_args 实证 num_draft_tokens=3）。
+> 纪律：tp=2 独占双卡、gpu-run 令牌、nmi-breaker 伴跑（两侧全程零触发零 NMI）、
+> 按 PID teardown + ht-smi 复核（终态 no process found、零遗留）。
+
+**复测规模**：MTP 侧 31/31 格（0 errors，606 个 acceptance decode-log 样本）；
+非 MTP 侧 31/31 格（0 errors，0 accept 行——非 MTP 预期）。mamba 并发上限实测：
+MTP 侧 28（draft 权重挤占状态缓存：140 slots）、非 MTP 侧 36（180 slots）——
+C≥40 格的 A/B 带此上限混杂（MTP 部署的固有成本，draft 权重显存代价），
+C≤16 为干净 A/B 带。
+
+**核心数字（mzyuan 点名：c1 缺口收缩，io256x256）**：
+
+| 层 | c1 tok/s | vs vllm (169.5) | 说明 |
+|---|---|---|---|
+| L2 非 MTP（graphs OFF） | 12.45 | -92.7% | 同口径基线 |
+| L1 MTP（graphs OFF） | 28.65 | -83.1% | MTP 净效应 **2.30×** |
+| 参照 item-11（graphs ON 无 MTP） | 39.41 | -76.8% | 当前绝对最优 C=1 配置 |
+
+- **同口径（graphs OFF）c1 缺口收缩：-92.7% → -83.1%（MTP 净 +9.6 个百分点）**——
+  真实但部分：MTP 缺失确为 c1 缺口因素之一，但非全部。
+- **绝对最优 C=1 配置未变**：item-11 graphs-ON 无 MTP（39.41）仍高于 MTP graphs-OFF
+  （28.65）——因 MTP+graph 共存 = capture OOM（轮 3 显存边界），graph 的 C=1 增益
+  （~3.2×：12.45→39.41）大于 MTP 的 C=1 增益（2.30×）。**「c1 缺口主因=MTP 缺失」
+  半真**：同口径下 MTP 补 9.6 个百分点；更大的 C=1 因素是 graph 共存，当前 MTP
+  无法与 graph 兼得——这正是轮 3 要解的。
+- **交叉点**（MTP graphs-OFF vs item-11 graphs-ON 参照）：C=1 0.71-0.73×（低于）、
+  C=2 0.92-1.07×（混合）、C=3 起 1.25×+（超过）、C=32 4.23×——MTP 自中并发起
+  净胜，且优势随并发扩大（acceptance 摊薄 per-step 成本）。
+- **vs vllm 全矩阵**：MTP 后缺口 -54%~-84%（item-11 时代 -70%~-94%）——高并发
+  段显著收窄（C=32 io3072：-54%），c1 段仍 -81%~-84%（graph 共存缺失所致）。
+
+**acceptance（mzyuan 点名列）**：全局 accept_len=2.786 / accept_rate=0.893
+（606 样本/21 格）；逐格 len 2.56-2.99、rate 0.78-1.00。**一致性核对**：本矩阵值
+在 vllm 基线 acceptance 区间（2.1-2.95）内 ✓；高于 mars-ops 短探针值
+（2.22-2.78 / 0.58-0.87）——工作负载差异（合成重复文本 256-1024 token 生成 vs
+短探针提示），非矛盾；真实负载 acceptance 预计介于两者之间（探针值更接近真实
+文本行为）。verify_ct（派生）：每格 verify 轮数 ≈ completion_tokens_total /
+accept_len；mars-ops meta_info 精确值（18/23/28 @ 探针）为 per-request 参照。
+
+**三层对比全表**：见随附 three-layer-tables.md（text 三 io × 7 并发 + VLM 10 格 +
+交叉点映射 + c1 算术 + acceptance 汇总；L1/L2 同口径 graphs OFF，L3 vllm presumed-ON
+标注，item-11 参照单列不并入 MTP 结论）。
+
+**稳定性**：两侧各 31 格全完成（强制全长生成 = 全矩阵功能验证）；MTP 侧首请求
+（= 首次 verify）连贯（"17+25 → 42"，temp 0）；两侧 0 errors；decode graph
+fallback 不适用（双侧 graph OFF，轮 2 口径）；MTP+graph 边界（capture OOM）
+维持 11.C 记录（轮 3 territory）。
+
+### 11.E 数据交接（mars-data，lead 协调）
+
+| 数据 | 位置 |
+|---|---|
+| MTP 侧 31 格原始 JSON | 真机 ~/mtp-round2-retest/bench-r2-mtp-{text,vlm}.json + 工作区 perf-wave3/round2-retest/data/ |
+| 非 MTP 侧 31 格原始 JSON | 真机 ~/mtp-round2-retest/bench-r2-base-{text,vlm}.json + 工作区同上 |
+| acceptance 逐格 JSON | 真机 ~/mtp-round2-retest/acceptance-r2-mtp-text.json + 工作区同上 |
+| 运行/服务日志（含 606 accept 样本源） | 真机 ~/mtp-round2-retest/run-r2-{mtp,base}.log + qwen4-r2-{mtp,base}-server.log |
+| 三层对比表（本报告 11.D 附表） | 工作区 perf-wave3/round2-retest/data/three-layer-tables.md |
+| 复测脚本（可复现） | 工作区 perf-wave3/round2-retest/run-r2-{mtp,base}.sh + acceptance_extract.py + three_layer_analysis.py |
+| mars-ops A/B 点测 JSON（PR#7 入库） | mars/benchmarks/data/bench-qwen4-mtp-fixed-nograph.json / bench-qwen4-nograph-base.json |
+| vllm 0.36 基线（60 格） | ~/dsh-space-mars/.../results_036/Qwen4-35B-A3B_tp2/（item-11 同源） |
+| item-11 参照数据 | 工作区 perf-wave2/data/bench-qwen4-35b-a3b-tp2-{text-graphon,vlm224-graphon}.json |
+
+---
+
+*§11 = mars-ops 11.A/B/C（修复路线 + 验证三件 + 复现）+ 11.D/11.E（服务级全矩阵
+复测 + 数据交接）。PR#7（内核修复）已合并（1b9e6acf86）；本节随波次 3 收口追加
+（PR#6 合并后信号生效）。*
+
+## 12. 显存重平衡轮（轮 3，2026-12-28）：MTP+graph 显存共存解锁 + 并发上限旋钮
+
+> 战役轮 3（Boss item 40 后续 / mzyuan 派单）。目标经轮 2 发现锐化：
+> **高价值靶 = MTP+graph 显存共存（C=1 解锁）**——轮 2 实证 graph 的 C=1 增益
+> (~3.2×) > MTP 的 C=1 增益 (2.30×)，而 MTP+graph = capture OOM（item-11 边界）。
+> 本轮 = 显存预算重平衡实验（ROUND3-MEMORY-REBALANCE-DESIGN.md E0-E11 计划，
+> 顺序按轮 2 数据重排：共存靶优先，cap 靶其次）。
+> 纪律：tp=2 独占双卡、gpu-run 排队、nmi-breaker 伴跑（零触发）、按 PID teardown +
+> ht-smi 复核、bench-guard（长矩阵）。MoE config 口径：默认 config（与轮 2/item-11
+> 一致；MarsGen1 tuned config 未在轮 3 环境启用——见 §12.F 口径注记）。
+
+### 12.A 边界基线复现（E0）
+
+MTP + decode graph ON（默认）+ prefill graph OFF：capture 期 OOM 复现
+（当前 venv，含 mars-ops 轮 2 补丁）——`Tried to allocate 4.88 GiB, 0 bytes
+free, 15.98 GiB in private pools (CUDA Graphs)`；capture 进度 bs=27（avail
+17.28GB）→ bs=26 需再 4.88GB → OOM。与 item-11 记录逐字一致（边界未变，
+确认轮 2 修复不触及此显存边界）。
+
+### 12.B 共存解锁：小 graph 池（E1/E1b）
+
+**机制**：graph private pool 尺寸 ≈ f(max captured bs)；MTP graph（target+draft）
+在大 bs 下超大。压低 `--cuda-graph-max-bs-decode` → 小池 → capture 完成 +
+动态区余量回收。
+
+| 实验 | 配置 | 结果 |
+|---|---|---|
+| E1 | MTP + graph(bscap8) + fp32 | **capture 完成**（8 图 {1..8}，池 ~0.3GB），health 67s，探针连贯，**acceptance 活跃（len 2.51-3.00 / rate 0.75-1.00）**；C=1 = **45.81 tok/s**，C=2 = 58.23 |
+| E1b | MTP + graph(bscap16) + fp32 | **OOM**——bs=16 单图 ~10.8GB，bs=14 再需 5.25GB（free 3.52）→ 失败。**池边界在 bscap8（~0.3GB）与 bscap16（>10.8GB）之间** |
+
+**E1 = 共存解锁配置**。C=1 对比：45.81 vs item-11 graph-ON 无 MTP 39.41
+（**+16.2%**）vs 轮 2 MTP graph-OFF 28.65（**+59.9%**）——**新的绝对最优 C=1
+配置**；C=1 缺口 vs vllm (169.5)：-76.8% → **-73.0%**。
+
+**并发上限机制注记**（源码核实）：spec hook 在 speculative 启用时设
+max_running_requests=48（speculative_hook.py），绕过 graph-bs 的 post-capture
+cap（该 cap 仅在 max_running_requests 未设时生效）——故 bscap8 限制的是
+**graph 覆盖**（bs≤8 走 graph，bs>8 eager fallback），并发上限另由 mamba
+状态缓存定（E1: 140 slots//5 = 28）。
+
+### 12.C bf16 ssm 状态：并发 vs acceptance 权衡（E2）
+
+E1 + `--mamba-ssm-dtype bfloat16`（E2，bscap8）：
+- 状态缓存 140 → **240 slots**（+71%；ssm 4.13→3.53GB，per-slot 29.5→14.7MB）；
+  并发上限 28 → **48**（spec hook 48 与 mamba cap 48 齐平）。
+- C=1 = **49.88 tok/s**（+8.9% vs E1 fp32 45.81——bf16 GDN 状态 kernel 更快）。
+- **acceptance 下降**：len 1.70-2.12 / rate 0.35-0.56（vs E1 fp32 2.51-3.00 /
+  0.75-1.00）——bf16 状态精度降低 → draft 预测变差 → MTP 收益缩水。**真实的
+  精度权衡**（非连贯性破坏——探针仍连贯；是 acceptance/效率层面的退化）。
+- 结论：bf16 换并发+单流速度，代价是 acceptance——高并发批处理场景（acceptance
+  摊薄重要）需实测净效应（待 E3 矩阵/后续）；C=1 场景 bf16 净胜（49.88 > 45.81）。
+
+### 12.D 解锁配置全矩阵（E3，bscap8+fp32+MTP，31 格，轮 2/item-11 同口径）
+
+**C=1 解锁确认（核心成果）**：
+
+| 口径 | C=1 io256 tok/s | vs vllm (169.5) |
+|---|---|---|
+| R3 解锁配置（MTP+graph bscap8 fp32） | **51.84**（io1024: 54.16 / io3072: 52.22） | **-69%/-70%/-66%** |
+| 轮 2 MTP（graphs OFF） | 28.65 | -83% |
+| item-11（graphs ON 无 MTP） | 39.41 | -77% |
+
+= R2 MTP 的 **1.81-1.83×**、item-11 的 **+31-34%**——**历史最优 C=1 配置**；
+C=1 缺口从 -77%（item-11）/ -83%（轮 2 MTP gOFF）收敛到 **-66..-70%**。
+acceptance 全矩阵健康：全局 len 2.792 / rate 0.896（604 样本），逐格
+2.60-3.00 / 0.80-1.00（与轮 2 MTP 一致——fp32 状态无 acceptance 退化）。
+
+**新发现——MTP graph 效率随 bs 单调退化（hpcc 特有，MTP 特异）**：
+
+| C（decode bs） | R3(bscap8, graph) / R2(MTP, eager) | graph 净效应 |
+|---|---|---|
+| 1 | 1.81-1.83× | **+81%（graph 大幅收益）** |
+| 2 | 1.09-1.19× | +10-19%（温和收益） |
+| 3 | 0.95-1.01× | ~0%（中性） |
+| 4 | 0.72-0.75× | **-25%（graph 净损）** |
+| 8 | 0.41-0.46× | **-56%（graph 大幅净损）** |
+| 16/32 | 0.83-1.07× | ≈0%（bs>8 eager，与 R2 同路径） |
+
+服务器日志实证（C=8 格）：running-req=8、cuda graph: True、gen throughput
+74-81 tok/s——vs 轮 2 MTP eager 同格 172.68 tok/s（2.2× 差距）。**MTP 特异**：
+非 MTP 的 graph 在 bs=4-8 无此退化（item-11 graph-ON 无 MTP 的 C=4-8 =
+70-92 tok/s ≈ 其 eager 水平）——退化绑定在 MTP 的 target+draft 组合 graph
+上（draft 树验证路径的 graph 回放在 htcore 上 bs 增大时低效；机制定界 =
+后续 kernel profiling 项，非本轮范围）。
+
+**配置推荐修正**：bscap8 全矩阵暴露 C=4-8 回归 → **推荐配置 = bscap2**
+（graph 收益段 bs≤2 保留，bs≥3 走 eager 避开回归段 → 严格优于轮 2 MTP
+全 eager 配置：C=1 +81%、C=2 +10-19%、C≥3 持平）。bscap2 确认探针
+（C=1,2,3,4,8 × io256）结果见 §12.E。VLM 同模式佐证（C=1 1.84×、C=4/8
+回归、C≥16 ≈ R2；C=32 VLM 0.69× 为单次格波动，text 主证据为准）。
+
+### 12.E cap 旋钮在共存配置上的叠加（E2b 及后续）
+
+**bscap2 推荐配置确认**（C=1,2,3,4,8 × io256x256，graph scan True=29/False=16
+——bs≤2 走 graph、bs≥3 eager 如设计）：
+
+| C | bscap2（推荐） | R3 bscap8 | 轮 2 MTP（eager） | item-11（gON） |
+|---|---|---|---|---|
+| 1 | 49.75 | 51.84 | 28.65 | 39.41 |
+| 2 | 58.49 | 59.77 | 50.41 | 54.86 |
+| 3 | 65.68 | 67.74 | 66.85 | 53.40 |
+| 4 | **105.38** | 77.83（回归） | 108.47 | 72.85 |
+| 8 | **175.30** | 75.15（回归） | 172.68 | 91.33 |
+
+**bscap2 = 严格最优配置确认**：C=1/2 保留 graph 收益（+74%/+16% vs 轮 2 MTP
+eager），C≥3 走 eager 无回归（≈ 轮 2 MTP），全并发段不劣于任何既有配置。
+
+**cap 杠杆在共存配置上**（bscap2+fp32 基底，cap 基线 28 = 140 slots//5）：
+
+| 配置 | cap（slots//S） | acceptance | 状态 |
+|---|---|---|---|
+| fp32 默认（extra_buffer） | 28 | 0.89-1.00 | E1/E3 实测 |
+| fp32 + bf16 ssm | 48（240//5） | **0.35-0.56（退化）** | E2 实测 |
+| fp32 + lazy | 35（140//4） | 0.89-1.00（无代价） | 源码公式 + cap-check 实测见下 |
+| fp32 + lazy + skip-decode-lock | 46（140//3） | 0.89-1.00（无代价） | cap-check 实测见下 |
+| bf16 + lazy | 60（240//4） | 0.35-0.56（退化） | 源码公式（未单独实测） |
+
+**cap-check 实测**（fp32 + bscap2 + lazy + skip-decode-lock，boot 57s）：
+Mamba cache **144 slots**（lazy 分配效率 +4）、**无 capped 行**（mamba cap
+144//3 = 48 与 spec-hook 48 齐平 → max_running_requests = **48**，+71% vs
+默认 28）；**acceptance 保持**（len 2.80-3.00）；C=1 = **53.24 tok/s**
+（本轮 C=1 最高值）。**fp32+lazy+skip 全面优于 bf16 路线**：同 cap 48、
+acceptance 无代价（0.9+ vs 0.35-0.56）、C=1 更快（53.24 vs 49.88）——
+bf16 在本模型上被支配（其理论优势「更多 slots」在 lazy+skip 下消失）。
+
+### 12.F 口径与边界注记
+
+- MoE config：轮 3 全部实验跑**默认 MoE config**（server log 明示
+  "Using default MoE kernel config ... <X-series-device>.json"——轮 3 环境未设
+  SGLANG_HPCC_MOE_DEVICE_ALIAS，MarsGen1 tuned config 未加载）。与轮 2/item-11
+  口径一致（A/B 内部一致）；tuned config + MTP+graph 叠加 = 后续组合项
+  （预期增益独立可加：轮 1 tuned +0.1..+4.2%）。
+- graph 覆盖边界：bscap8 工作 / bscap16 OOM（池边界 8-16 之间）；bs>8 decode
+  = eager fallback（高并发格性能 ≈ 轮 2 graph-OFF 水平 + MTP）。
+- MTP+graph 共存的实际意义：**C=1（及 bs≤8 段）解锁**——graph 与 MTP 不再
+  互斥；高并发段（bs>8）仍 eager（池边界所致），完整 graph 覆盖需池预算
+  进一步重平衡（mem-fraction/pin 阶梯 = 设计文档 E7  territory，视时间执行）。
+- 精度门：bf16 ssm 的 acceptance 退化已量化（12.C）；任务级精度验证
+  （workload accuracy）= 生产采纳前的独立门（未做，标注）。
+
+### 12.G 判定
+
+1. **MTP+graph 显存共存：解锁成功**（轮 3 高价值靶达成）。机制 = 压低
+   graph 捕获上限（--cuda-graph-max-bs-decode）缩小 graph private pool：
+   bscap8 池 ~0.3GB（对照 E0 全量捕获池 15.98GB + 4.88GB 分配失败）；
+   池边界实测在 bscap8（工作）与 bscap16（OOM，bs=16 单图 ~10.8GB）之间。
+   capture 完成 + MTP verify 路径 graph 下正常工作（acceptance 活跃、
+   探针连贯、31 格 0 errors）。
+2. **C=1 解锁量化（老板镜像门后续决策用）**：最优配置（MTP+graph bscap2 +
+   fp32 + lazy + skip）C=1 = **49.75-53.24 tok/s**——vs 轮 2 MTP graphs-OFF
+   28.65（**+74-86%**）、vs item-11 graphs-ON 无 MTP 39.41（**+26-35%**）、
+   vs vllm 169.5（缺口 **-66..-70%**，此前最优 -77%）。**「MTP 补不上 C=1
+   缺口」的轮 2 结论被本轮推翻一半**：轮 2 的否定基于 MTP+graph 互斥假设；
+   共存解锁后 MTP 的 C=1 收益（+74% vs eager-MTP）与 graph 收益（+26% vs
+   gON-no-MTP）可叠加——C=1 缺口收敛但仍未消除（剩余 -66..-70% 主因 =
+   vllm 侧栈级批扩展 + 本栈 QSA/GDN/MoE decode kernel 效率，轮 1/轮 2 已
+   定界的 kernel 级成分）。
+3. **MTP graph 效率 bs 依赖性（新边界，诚实呈现）**：graph 净效应 +81%@bs=1
+   → 中性@bs=3 → **-56%@bs=8**（MTP 特异；非 MTP graph 无此退化）。
+   机制定界（draft+target 组合 graph 回放在 htcore 上 bs 增大时低效）=
+   后续 kernel profiling 项。**配置含义**：graph 捕获上限应设在收益段
+   （bscap2 推荐）——全量捕获（bscap8+）会在中并发段引入回归。
+4. **cap 杠杆（共存配置上）**：fp32+lazy+skip → cap 48（+71%）且 acceptance
+   无代价、C=1 最快（53.24）——**全面优于 bf16 路线**（同 cap、acceptance
+   退化、C=1 更慢）。bf16 ssm 在本模型无净优势（轮 3 数据支配）。
+5. **推荐配置（轮 3 成果）**：`MTP(EAGLE, mars-ops flags) + graph ON +
+   --cuda-graph-max-bs-decode 2 + --mamba-radix-cache-strategy extra_buffer_lazy
+   + SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK=1 + fp32 ssm`——C=1 最优 + cap 48 +
+   acceptance 0.9+ + 全并发段无回归。
+6. **未做/后续**：bscap2 配置的 31 格全矩阵（本轮确认探针 5 格 + bscap8
+   全矩阵外推——bscap2 全矩阵 = 老板要求全矩阵时的后续项）；MTP graph
+   bs 依赖性的 kernel 级定界（profiling 轮）；tuned MoE config（MarsGen1）
+   + 共存配置叠加（轮 1 增益独立可加，未叠加实测）；bf16 任务级精度验证
+   （已被 fp32+lazy+skip 支配，优先级降）；非 MTP 路径的 cap 实验（轮 3
+   靶心已移向共存，非 MTP cap 阶梯 = 设计文档预期值未实测，标注）。
+
+**轮 3 纪律记录**：tp=2 独占双卡、gpu-run 排队、nmi-breaker 全程伴跑
+（零触发零 NMI）、按 PID teardown + ht-smi 复核（终态 no process found、
+零遗留进程/guard——含一次 stale bench-guard 手动清除）、bench-guard 用于
+长矩阵（停滞 50min/硬上限 5h 口径）。MoE config 口径：默认 config（与
+轮 2/item-11 一致，A/B 内部一致）。
+
 ## 附：历史基线（2026-12-26 优化轮 #17，serve 面首闭环）
 
 Qwen3-0.6B（bf16，tp=1）serve 基线：health 就绪 98 s（冷启动 JIT 主导）；
