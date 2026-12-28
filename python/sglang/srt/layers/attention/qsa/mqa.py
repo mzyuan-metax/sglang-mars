@@ -128,7 +128,9 @@ def _prefill_num_stages(
     """Pipeline depth for the prefill kernels. The default 3 stages need
     (block_q * heads + 3 * block_n) * head_dim elements of shared memory, which
     overflows gfx942's LDS for bf16 at head_dim 128; use the deepest that fits."""
-    if not is_gfx942_supported():
+    # The ceiling applies to both gfx942 LDS and Mars HTHPCC shared memory
+    # (64KB per block on htcore1000); pick the deepest pipeline that fits.
+    if not is_gfx942_supported() and "mars" not in torch.__version__:
         return 3
     itemsize = torch.empty((), dtype=dtype).element_size()
     for stages in (3, 2, 1):
