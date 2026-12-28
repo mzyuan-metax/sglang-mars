@@ -422,6 +422,11 @@ def tilelang_qsa_mqa_prefill(
         heads=heads,
         head_dim=head_dim,
         block_q=block_q,
+        # Mars HTHPCC: 64KB shared memory per block — the default 3 pipeline
+        # stages overflow it for the Qwen4 indexer shape (81920B requested).
+        # Mirrors the 0.5.21 num_stages=1 adaptation and the sparse_attn
+        # _get_best_config guard.
+        num_stages=1 if ("mars" in torch.__version__) else 3,
         dtype=_TILELANG_DTYPES[scoring_dtype],
     )(
         q_padded.reshape(-1, head_dim),
@@ -523,6 +528,9 @@ def tilelang_qsa_mqa_prefill_relative(
         key_splits=_prefill_key_splits(
             padded_rows // block_q, width, block_n, q.device
         ),
+        # Mars HTHPCC: 64KB shared memory per block — same guard as the
+        # packed prefill call site (spec-verify EXTEND path uses this kernel).
+        num_stages=1 if ("mars" in torch.__version__) else 3,
         dtype=_TILELANG_DTYPES[scoring_dtype],
     )(
         q_padded.reshape(-1, head_dim),
@@ -593,10 +601,11 @@ def tilelang_qsa_mqa_decode(
         )
     if not q.shape[0] or not max_model_len:
         return logits
-    # CUDA MMA accepts an eight-wide N dimension, while ROCm MFMA requires
-    # sixteen. Zero-padding preserves the weight-free head sum on both paths.
+    # MMA N-atom width: CUDA m16n8 accepts eight; ROCm MFMA and htcore
+    # (16x16x16 MMA atom; tilelang hpcc backend k_n_per_warp=16) require
+    # sixteen. Zero-padding preserves the weight-free head sum (reduce_sum).
     query_heads, head_dim = q.shape[1:]
-    head_alignment = 16 if is_hip() else 8
+    head_alignment = 16 if (is_hip() or "mars" in torch.__version__) else 8
     kernel_heads = max(
         head_alignment,
         ((query_heads + head_alignment - 1) // head_alignment) * head_alignment,
