@@ -1,0 +1,19 @@
+# wave-3 tuning run summary (Qwen4-35B-A3B tp=2 shard shape)
+# tool: benchmark/kernels/fused_moe_triton/tuning_fused_moe_triton.py (ray local-executor stub, upstream logic unmodified except TritonError catch)
+# shapes: E=256 N=256 hidden=2048 topk=8 bf16; search space: 368/1920 (64KB smem formula filter); runtime: 1465.5s; single GPU (shard shapes tp-invariant)
+# winners per batch size:
+#   bs=1: M=16 N=32 K=64 GM=64 warps=4 stages=3
+#   bs=2: M=16 N=32 K=64 GM=64 warps=4 stages=3
+#   bs=4: M=16 N=64 K=64 GM=32 warps=4 stages=3
+#   bs=8: M=16 N=64 K=64 GM=1 warps=4 stages=4
+#   bs=16: M=16 N=64 K=64 GM=1 warps=4 stages=3
+#   bs=32: M=16 N=64 K=64 GM=16 warps=4 stages=3
+#   bs=64: M=16 N=64 K=64 GM=1 warps=4 stages=3
+#   bs=128: M=16 N=64 K=64 GM=1 warps=4 stages=3
+#   bs=256: M=16 N=64 K=64 GM=1 warps=4 stages=3
+#   bs=512: M=32 N=64 K=64 GM=1 warps=4 stages=3
+#   bs=1024: M=64 N=64 K=64 GM=1 warps=8 stages=3
+#   bs=2048: M=64 N=64 K=64 GM=1 warps=8 stages=3
+#   bs=4096: M=128 N=128 K=64 GM=1 warps=8 stages=2
+# config artifact: python/sglang/srt/layers/moe/moe_runner/triton_utils/configs/triton_3_6_0/E=256,N=256,device_name=MarsGen1.json
+# load binding: deployment env SGLANG_HPCC_MOE_DEVICE_ALIAS (repo carries zero device model strings)

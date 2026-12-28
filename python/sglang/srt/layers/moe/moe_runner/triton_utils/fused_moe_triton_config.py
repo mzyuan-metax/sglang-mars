@@ -16,7 +16,38 @@ logger = logging.getLogger(__name__)
 _is_hip = is_hip()
 _is_gfx95 = _is_hip and is_gfx95_supported()
 _is_xpu = is_xpu()
+_is_hpcc = "mars" in torch.__version__
 _LOW_SMEM_FP8_DEFAULT_CUTOFF_BYTES = 128 * 1024
+
+
+def _hpcc_device_gen_alias(device_name: str) -> str:
+    """Map an hpcc device name to its MoE-config generation token.
+
+    Repo hygiene: device model strings must not enter the repository (file
+    names, comments, docs), so the device-name -> generation-token binding is
+    supplied by the deployment environment instead of a code table:
+
+        SGLANG_HPCC_MOE_DEVICE_ALIAS="SanitizedName=Token;SanitizedName2=Token2"
+
+    where SanitizedName is get_device_name() with spaces replaced by
+    underscores. Generation tokens are architecture-generation labels (e.g.
+    "MarsGen1" = the current-generation Mars GPU architecture this deployment
+    targets; a future generation would use "MarsGen2"). Both the tuning tool
+    (write side) and the server (read side) build config file names through
+    this module, so the alias stays consistent by construction. Unset or
+    unmatched -> the device name passes through unchanged (non-hpcc platforms
+    never reach this function).
+    """
+    spec = os.environ.get("SGLANG_HPCC_MOE_DEVICE_ALIAS", "")
+    if not spec:
+        return device_name
+    for pair in spec.split(";"):
+        if "=" not in pair:
+            continue
+        key, token = pair.split("=", 1)
+        if key.strip() == device_name:
+            return token.strip()
+    return device_name
 
 
 @functools.lru_cache(maxsize=None)
@@ -44,6 +75,8 @@ def get_config_file_name(
     down_moe: bool = False,
 ) -> str:
     device_name = get_device_name().replace(" ", "_")
+    if _is_hpcc:
+        device_name = _hpcc_device_gen_alias(device_name)
     dtype_selector = "" if not dtype else f",dtype={dtype}"
     block_shape_selector = (
         "" if not block_shape or not all(block_shape) else f",block_shape={block_shape}"
