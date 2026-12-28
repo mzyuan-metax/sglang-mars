@@ -108,7 +108,12 @@ from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 _IS_GFX95 = is_gfx95_supported()
 from sglang.srt.utils import is_cuda, is_hip, is_sm100_supported, get_bool_env_var
-from flash_mla.flash_mla_interface import FlashMLASchedMeta
+try:
+    from flash_mla.flash_mla_interface import FlashMLASchedMeta
+except ImportError:
+    # optional dependency; only consumed as a dataclass annotation on the
+    # DSA-MLA path (unused here). Upstream 1.0.x keeps this under TYPE_CHECKING.
+    FlashMLASchedMeta = None
 
 
 @lru_cache(maxsize=None)
@@ -129,7 +134,11 @@ def _support_fp8_mma(device_index: int = 0) -> bool:
     return arch in fp8_mma_sms
 
 if is_cuda():
-    import deep_gemm
+    try:
+        import deep_gemm
+    except ImportError:
+        # optional vendor JIT library; DSA-MLA paths stay dormant without it
+        deep_gemm = None
 
 if TYPE_CHECKING:
     from sglang.srt.layers.radix_attention import RadixAttention
