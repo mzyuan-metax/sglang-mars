@@ -669,9 +669,9 @@ class GroupCoordinator:
             # In summary: We select the appropriate allreduce method for
             #  each mode based on the algorithm order in the table and
             #  their usage conditions.
-            pynccl_comm = self.pynccl_comm
+            pynccl_comm = self.get_available_pynccl_comm()
             maybe_pynccl_context: Any
-            if not pynccl_comm:
+            if pynccl_comm is None:
                 maybe_pynccl_context = nullcontext()
             else:
                 maybe_pynccl_context = pynccl_comm.change_state(enable=True)
@@ -990,7 +990,7 @@ class GroupCoordinator:
             and self.torch_symm_mem_comm.should_torch_symm_mem_allreduce(input_)
         ):
             return "torch_symm_mem"
-        if is_in_tc_piecewise_cuda_graph() and self.pynccl_comm is not None:
+        if is_in_tc_piecewise_cuda_graph() and self.get_available_pynccl_comm() is not None:
             # For piecewise cuda graph, we use pynccl outplace allreduce
             return "pynccl"
         return None
@@ -1065,8 +1065,15 @@ class GroupCoordinator:
         assert out is not None
         return out
 
-    def _all_reduce_in_place(self, input_: torch.Tensor) -> None:
+    def get_available_pynccl_comm(self) -> Optional[Any]:
+        """Return the PyNccl communicator only when it initialized successfully."""
         pynccl_comm = self.pynccl_comm
+        if pynccl_comm is None or not pynccl_comm.available:
+            return None
+        return pynccl_comm
+
+    def _all_reduce_in_place(self, input_: torch.Tensor) -> None:
+        pynccl_comm = self.get_available_pynccl_comm()
         torch_symm_mem_comm = self.torch_symm_mem_comm
         if pynccl_comm is not None and not pynccl_comm.disabled:
             pynccl_comm.all_reduce(input_)
