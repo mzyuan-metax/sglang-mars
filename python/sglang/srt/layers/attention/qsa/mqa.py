@@ -528,6 +528,9 @@ def tilelang_qsa_mqa_prefill_relative(
         key_splits=_prefill_key_splits(
             padded_rows // block_q, width, block_n, q.device
         ),
+        # Mars HTHPCC: 64KB shared memory per block — same guard as the
+        # packed prefill call site (spec-verify EXTEND path uses this kernel).
+        num_stages=1 if ("mars" in torch.__version__) else 3,
         dtype=_TILELANG_DTYPES[scoring_dtype],
     )(
         q_padded.reshape(-1, head_dim),
