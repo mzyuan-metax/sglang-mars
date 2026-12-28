@@ -204,6 +204,12 @@ def _context_parallel_sequence_counts(num_heads: int, device: torch.device) -> l
     """The sequence counts for which FlashInfer's automatic policy
     (``use_cp="auto"``) runs the context-parallel prefill with ``num_heads``
     local heads on ``device``; empty when it never does."""
+    if "mars" in torch.__version__:
+        # The htcore backend rejects context-parallel prefill (use_cp=True),
+        # so the automatic policy never runs it here; returning counts would
+        # make prewarm_extend call flashinfer with use_cp=True and die on
+        # NotImplementedError (only ValueError is guarded there).
+        return []
     try:
         from flashinfer.gdn_kernels.delta_rule_dsl.varlen_helper import (
             should_use_cp_host,
