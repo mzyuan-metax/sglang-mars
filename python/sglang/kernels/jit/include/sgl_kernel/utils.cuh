@@ -116,10 +116,15 @@ namespace device {
 #define SGL_DEVICE __forceinline__ __device__
 #define SGL_DEVICE_HOST __forceinline__ __device__ __host__
 
+// cu-bridge has no grid-constant parameter qualifier.
+#if defined(__HPCC__) && !defined(__grid_constant__)
+#define __grid_constant__
+#endif
+
 // Architecture detection: SGL_CUDA_ARCH is injected by load_jit() and is
 // available in both host and device compilation passes, whereas __CUDA_ARCH__
 // is only defined by nvcc during the device pass.
-#if !defined(USE_ROCM)
+#if !defined(USE_ROCM) && !defined(__HPCC__)
 #if !defined(SGL_CUDA_ARCH)
 #error "SGL_CUDA_ARCH is not defined. JIT compilation must inject -DSGL_CUDA_ARCH via load_jit()."
 #endif
@@ -163,10 +168,15 @@ template <uint32_t kNumThreads = kWarpThreads>
 SGL_DEVICE uint32_t get_lane_id() {
 #ifndef USE_ROCM
   static_assert(kNumThreads <= 32 && host::is_pow2(kNumThreads));
+#ifdef __HPCC__
+  // Mars cu-bridge does not support the PTX lane-id register instruction.
+  return threadIdx.x % kNumThreads;
+#else
   uint32_t lane_id;
   asm volatile("mov.u32 %0, %%laneid;" : "=r"(lane_id));
   if constexpr (kNumThreads != 32) lane_id %= kNumThreads;
   return lane_id;
+#endif
 #else
   static_assert(kNumThreads <= 64 && host::is_pow2(kNumThreads));
   // AMD has no lane-id register: `__lane_id()` is computed from the exec mask as
