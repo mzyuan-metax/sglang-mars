@@ -763,10 +763,11 @@ def tilelang_qsa_mqa_decode(
         or (gfx95_launch and not page_table.shape[1])
     ):
         return logits
-    # CUDA MMA accepts an eight-wide N dimension, while ROCm MFMA requires
-    # sixteen. Zero-padding preserves the weight-free head sum on both paths.
+    # MMA N-atom width: CUDA m16n8 accepts eight; ROCm MFMA and htcore
+    # (16x16x16 MMA atom; tilelang hpcc backend k_n_per_warp=16) require
+    # sixteen. Zero-padding preserves the weight-free head sum (reduce_sum).
     query_heads, head_dim = q.shape[1:]
-    head_alignment = 16 if is_hip() else 8
+    head_alignment = 16 if (is_hip() or "mars" in torch.__version__) else 8
     kernel_heads = max(
         head_alignment,
         ((query_heads + head_alignment - 1) // head_alignment) * head_alignment,
