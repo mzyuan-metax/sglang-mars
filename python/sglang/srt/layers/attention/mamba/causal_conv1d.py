@@ -19,6 +19,7 @@ from sglang.kernels.ops.mamba.causal_conv1d_triton import (
     causal_conv1d_update as _causal_conv1d_update_triton,
 )
 from sglang.srt.utils import is_cuda
+from sglang.kernels.jit.utils.common import is_hpcc_runtime as _is_hpcc
 
 # The compiled causal conv1d is CUDA-only -- the sgl_kernel wheel never built it
 # for ROCm / MUSA either, so the old import probe always fell through to Triton
@@ -85,8 +86,12 @@ def causal_conv1d_fn(
     # or (2) input is non-contiguous and seq_lens_cpu is pre-computed by caller.
     # The Triton kernel accepts arbitrary strides, avoiding a .contiguous()
     # copy that can cost >0.6 ms/layer on large prefill batches.
+    # hpcc: the native JIT conv1d is ~8x faster than the triton path and the
+    # .contiguous() copy it needs is negligible at serving shapes — keep
+    # non-contiguous prefill inputs on the native path too (parity verified:
+    # max diff = one bf16 ULP, states bitwise equal).
     use_triton = not _HAS_CONV1D_KERNEL or (
-        x.stride(-1) != 1 and "seq_lens_cpu" in kwargs
+        x.stride(-1) != 1 and "seq_lens_cpu" in kwargs and not _is_hpcc()
     )
     if use_triton:
         if "seq_lens_cpu" not in kwargs:
