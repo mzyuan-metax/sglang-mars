@@ -5,7 +5,10 @@ from dataclasses import dataclass
 from typing import List, Optional
 
 import pybase64
-from datasets import load_dataset
+try:
+    from datasets import load_dataset
+except ImportError:  # offline stack without HF datasets; only random/custom paths used
+    load_dataset = None
 from transformers import AutoProcessor, AutoTokenizer
 
 from sglang.benchmark.datasets.common import BaseDataset, DatasetRow
