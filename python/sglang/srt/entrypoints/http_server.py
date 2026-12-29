@@ -423,6 +423,22 @@ async def lifespan(fast_api_app: FastAPI):
             _global_state.tokenizer_manager,
         )
         logger.info("Warmup ended")
+    # Default-on serving-shape warmup (out-of-box deployment): prefill_shapes
+    # covers 64..32K prefill shapes (power-of-two sizes plus midpoints,
+    # including the common 256/1024/3072 serving lengths) and absorbs the
+    # per-process first-call tax plus per-shape JIT compilation, so the first
+    # request after startup is not cold. Skipped when warmup is explicitly
+    # disabled (skip_server_warmup) or the user already listed prefill_shapes.
+    if not get_serving().skip_server_warmup:
+        _wl = [n for n in (get_serving().warmups or "").split(",") if n]
+        if "prefill_shapes" not in _wl:
+            logger.info("Running default serving-shape warmup (prefill_shapes)...")
+            await execute_warmups(
+                get_disagg().disaggregation_mode,
+                ["prefill_shapes"],
+                _global_state.tokenizer_manager,
+            )
+            logger.info("Default serving-shape warmup ended.")
 
     # Start the native gRPC server and warmup inside the try so a failure in
     # either still runs the finally cleanup below. Native gRPC is enabled via
