@@ -230,8 +230,8 @@ class GatedResidual(HyperConnectionBase):
             )
             return (R + injection).flatten(-2)
 
-        self._mix_compute = torch.compile(_mix_compute)
-        self._combine_compute = torch.compile(_combine_compute)
+        self._mix_compute = torch.compile(_mix_compute, dynamic=True)
+        self._combine_compute = torch.compile(_combine_compute, dynamic=True)
 
     def mix(
         self,
