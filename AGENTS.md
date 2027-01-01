@@ -228,6 +228,18 @@ use bracket-trick patterns (`launch_[s]erver`) or kill by explicit PID.
 | 2026-12-27 | Perf wave-2 (graph default flip + 27B re-measure + flashinfer boundary) | **DONE — PR (base 1.0.1)** | A: decode cuda graph default flipped ON after three-face validation — 45-min mixed-load soak (15247 reqs, 0 fallbacks/crashes/NMI), VLM 8/8 cells +27..176%, tp=2 verified (2249/2249 decode steps graphed); determinism controls: graph ON == OFF bit-identical, soak p3 variants = degenerate-prompt near-tie flips (not graph). Prefill graph stays OFF — instruction-level boundary: BreakableCUDAGraph `_check_cuda_bindings` hard-requires the NVIDIA-only `cuda-python` package (scheduler dies at capture). Escape hatches: `SGLANG_BENCH_NO_GRAPHS=1` / `--disable-decode-cuda-graph`. B: Qwen3.8-27B tp=2 re-measure (head_dim 256 → H1 applies; qwen3_5 → H2 applies): 24/24 cells +51..204%, single-stream ~3× (14.3→43.5 tok/s), new peak 591.9 tok/s, 3072×1024 saturation 252–254→382–396. C: flashinfer/FA unlock scoped, NOT implemented — boot-killer pinpointed to symbol level (unguarded `compressed_tensors_w4a4_mxint4_moe.py:44` import of `flashinfer.fused_moe.convert_to_block_layout`/MXINT4 Gen APIs + `flashinfer_utils.py:6` `comm.mnnvl`, absent from flashinfer-mars 0.2.6); attention API surface + AOT fatbins (bf16 D=256 all variants) ready; unlock checklist + parity/matrix criteria recorded for a future wave. Details + raw data: `mars/PERF.md` §9, `mars/benchmarks/data/`. Ops lesson: stale-guard race recurred once (guard release sweep killed the next run's server) — protocol strengthened (kill guards with the run; verify zero stale guards before relaunch). Zero NMI events; GPU released clean after every run. |
 | 2026-12-27 | Perf wave-3 audit (audit.sh full-tree + per-commit --text) | known-false-positive released; wave files clean | Full-tree: same 3 upstream pre-existing hits as 12-26/12-27 (vendor name in the upstream integration list; monitoring-docs password placeholder; video-codec constant in a test file) — not rewritten (fidelity principle); all wave-3 additions (MoE config gen-alias loader, tuner error-clause patch, tuned config JSON, PERF §10, data files) zero hits. Per-commit --text: all 4 messages pass (no version/vendor/model strings). X-series full-tree check: wave-3 files zero hits — the device-name binding lives in the deployment environment (env-supplied alias), repo carries zero model strings. |
 
+### Branch up-shift & red-line exemption ledger (2026-12-31)
+
+| Date | Event | Detail | Verification |
+|---|---|---|---|
+| 2026-12-31 | Branch up-shift (boss ruling, option A) | main := `1.0.1` tip (force-push, GitHub only); backup tag `archive/main-pre-upshift-3339957f2d` | Pre-push backup tag verified in place; `--force-with-lease` pinned the old main SHA; readback: main == 1.0.1 tip (`a4e7b9c79b`); tags/Releases untouched; old-main-unique commits (4) all content-covered in 1.0.1 (moe_align fix = patch-equivalent; two docs = same subjects, 1.0.1 copies supersets; port commit = orphan base superseded by the 1.0.1 adaptation base) — no cherry-pick needed |
+
+#### 红线豁免台账 (red-line exemption ledger)
+
+| Repo | Date | Exemption | Ruling |
+|---|---|---|---|
+| sglang-mars | 2026-12-31 | main history rewrite (force-push up-shift to the 1.0.1 line; "no direct push to main" red-line exemption, following the vLLM-mars precedent) | Boss (relayed via mzyuan; ruling "按照你建议来" = option A); force-push GitHub only (Gitee syncs at tag/Release); reason: main = latest ported version line (2026-12-28 policy), old main was an orphan upstream-sync line |
+
 ## License
 
 Preserves the upstream license — see [`LICENSE`](LICENSE). The unmodified upstream README is
