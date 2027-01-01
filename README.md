@@ -1,5 +1,7 @@
 # sglang-mars
 
+[中文版](README_CN.md)
+
 ## 1. Overview
 
 SGLang is a high-performance LLM inference and serving framework with
@@ -18,8 +20,9 @@ hardware.
 
 | Branch | Version | Highlights |
 |---|---|---|
+| `main` | 1.0.1 | Latest ported version line (aligned to `1.0.1`, 2026-12-31 branch policy) |
 | `1.0.1` | 1.0.1 | Official-source port: JIT/htcc compatibility, 64KB-smem attention tiles, Qwen4-MoE checkpoint mapping |
-| `main` | 1.0.0 | Official-source port (baseline) |
+| `1.0.0` | 1.0.0 | Official-source port: JIT/htcc compatibility, 64KB-smem attention tiles, Qwen4-MoE checkpoint mapping |
 | `0.5.14` / `0.5.21` / `0.5.23` | 0.5.x lines | Vendor-adapted lineage (boundary-aware naming conversion) |
 
 ## 2. Features
@@ -123,9 +126,10 @@ Dependency file: [AGENTS.md](AGENTS.md) (offline build section).
 
 ## 9. Release
 
-- Tags `v0.5.14` / `v0.5.21` / `v0.5.23` / `v1.0.0`; Releases page:
-  https://github.com/mzyuan-metax/sglang-mars/releases
-- License: Apache-2.0 (upstream SGLang).
+1. Published tags: `v0.5.14` / `v0.5.21` / `v0.5.23` / `v0.5.23.1` / `v1.0.0` / `v1.0.0.1`; Releases page:
+   https://github.com/mzyuan-metax/sglang-mars/releases
+2. `v1.0.1`: tag created; Release pending version-line ruling (main aligned to the 1.0.1 line per the 2026-12-31 branch policy).
+3. License: Apache-2.0 (upstream SGLang).
 
 ## Disclaimer
 
